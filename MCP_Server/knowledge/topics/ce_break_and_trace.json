@@ -1,0 +1,93 @@
+{
+  "id": "ce-break-and-trace",
+  "title": "Cheat Engine: Break and Trace, Breakpoints & DBVM Watches",
+  "category": "cheat-engine",
+  "summary": "Bounded observations, debugger interfaces, register capture and cleanup on authorized targets.",
+  "source": {
+    "title": "Help File: Break and trace",
+    "url": "https://wiki.cheatengine.org/index.php?title=Help_File:Break_and_trace",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "break-and-trace",
+    "breakpoints",
+    "hardware-breakpoint",
+    "dbvm",
+    "debugger",
+    "veh",
+    "lbr",
+    "watchpoint",
+    "tracing"
+  ],
+  "related_tools": [
+    "set_breakpoint",
+    "set_data_breakpoint",
+    "remove_breakpoint",
+    "list_breakpoints",
+    "clear_all_breakpoints",
+    "get_breakpoint_hits",
+    "start_dbvm_watch",
+    "poll_dbvm_watch",
+    "stop_dbvm_watch",
+    "debug_process",
+    "debug_is_debugging",
+    "debug_get_current_debugger_interface",
+    "debug_get_context",
+    "debug_set_context",
+    "debug_continue",
+    "debug_detach",
+    "debug_set_breakpoint_for_thread",
+    "debug_set_last_branch_recording",
+    "debug_get_last_branch_record",
+    "trace_access_once"
+  ],
+  "sections": [
+    {
+      "id": "breakpoint-mechanisms",
+      "title": "Hardware Breakpoints vs. Software Breakpoints vs. DBVM",
+      "content": "Hardware breakpoints use the four debug registers. DBVM watches require an already active driver and hypervisor. Check the effective access type and retrieve results before expiry.",
+      "key_points": [
+        "This bridge's set_breakpoint() and set_data_breakpoint() use hardware breakpoints (DR0-DR3) in non-blocking logging mode.",
+        "Use one watch at a time for a given range and verify cleanup.",
+        "Keep start_dbvm_watch() scoped with whole_page=False and log_stack=False unless needed, to avoid excessive trap overhead.",
+        "Use trace_access_once for a bounded aligned four-byte observation. Manual breakpoints and DBVM watches expire after 60 seconds by default. Poll before expiry. A reported IP may follow the actual access."
+      ]
+    },
+    {
+      "id": "debugger-interfaces",
+      "title": "Cheat Engine Debugger Interfaces",
+      "content": "debug_process(interface) selects the debugging backend: 0=default, 1=Windows native debugger (standard Win32 debug API, sets PEB BeingDebugged), 2=VEH debugger (Vectored Exception Handler injected into target — avoids OS debugger attachment), 3=Kernel debugger (DBK driver), 4=DBVM hypervisor debugger. Check current state with debug_is_debugging() and debug_get_current_debugger_interface().",
+      "key_points": [
+        "Use an already configured VEH interface for isolated hardware tests.",
+        "Per-thread breakpoints (debug_set_breakpoint_for_thread) isolate a single worker thread when multiple threads hit the same address.",
+        "Intel Last Branch Recording (debug_set_last_branch_recording / debug_get_last_branch_record) captures recent branch history via kernel debugger without single-step slowdown."
+      ]
+    },
+    {
+      "id": "tracing-and-cleanup",
+      "title": "Hit Buffering, Context Inspection, and Cleanup",
+      "content": "Non-breaking hardware breakpoints log register snapshots (and optional stack frames) into an in-memory buffer retrieved with get_breakpoint_hits(id, clear=True). For paused breakpoints, inspect or modify registers with debug_get_context(extra_regs=True) / debug_set_context(), and resume with debug_continue('run' | 'step_into' | 'step_over'). Always remove breakpoints or stop DBVM watches when finished.",
+      "key_points": [
+        "Hardware data watchpoints must be aligned to their size (e.g., 4-byte watchpoint on a 4-byte-aligned address).",
+        "On x86/x64, a data watchpoint fires AFTER the accessing instruction executes, so RIP points to the NEXT instruction — inspect the preceding instruction via disassemble()."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Tracing What Writes to a Memory Address Safely",
+      "steps": [
+        "If DBVM is loaded, call start_dbvm_watch(address, mode='w', size=4); otherwise call set_data_breakpoint(address, access_type='w', size=4).",
+        "Trigger the action in the target process.",
+        "Poll hits via poll_dbvm_watch(address) or get_breakpoint_hits(id, clear=True).",
+        "Disassemble around the reported instruction pointer (remembering data watchpoints often report RIP at the instruction following the access).",
+        "Clean up with stop_dbvm_watch(address) or remove_breakpoint(id)."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Only 4 hardware breakpoint slots (DR0-DR3) exist per thread; always remove unused breakpoints with remove_breakpoint() or clear_all_breakpoints().",
+    "Setting a DBVM watch with whole_page=True on a busy heap page can cause severe target slowdown — keep whole_page=False and specify exact size.",
+    "Never leave modal dialogs or paused threads hanging without calling debug_continue() or unpause_process()."
+  ]
+}

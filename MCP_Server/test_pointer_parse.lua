@@ -2,9 +2,9 @@
 -- Run: lua MCP_Server/test_pointer_parse.lua   (from repo root, or from MCP_Server/)
 local here = arg[0]:match("^(.*)[/\\]") or "."
 
--- The whole bridge will not compile under stock Lua 5.4+ (a const difference in
--- the JSON codec at line 357), so extract and load only the UNIT-24 slice over a
--- small toHex fixture (UNIT-24's only chunk-local dependency).
+-- The whole bridge requires Cheat Engine's Lua 5.3 runtime globals, so extract
+-- and load only the UNIT-24 slice over a small toHex fixture (UNIT-24's only
+-- chunk-local dependency).
 local function loadUnit24()
     local f = assert(io.open(here .. "/ce_mcp_bridge.lua", "r"))
     local src = f:read("*a"); f:close()

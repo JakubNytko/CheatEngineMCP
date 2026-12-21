@@ -1,0 +1,90 @@
+{
+  "id": "ce-memory-scanning",
+  "title": "Cheat Engine: Memory Scanning",
+  "category": "cheat-engine",
+  "summary": "Reference for Cheat Engine memory scanning: value types, scan options, alignment, protection filters (+W-C/+X), unknown initial value behavior, AOB scanning, and persistent scan sessions.",
+  "source": {
+    "title": "Cheat Engine: Memory Scanning",
+    "url": "https://wiki.cheatengine.org/index.php?title=Cheat_Engine:Memory_Scanning",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "memory-scanning",
+    "scan_all",
+    "next_scan",
+    "aob",
+    "float",
+    "double",
+    "unknown-initial-value",
+    "protection-filter",
+    "persistent-scan"
+  ],
+  "related_tools": [
+    "scan_all",
+    "next_scan",
+    "get_scan_results",
+    "aob_scan",
+    "aob_scan_unique",
+    "aob_scan_module",
+    "aob_scan_module_unique",
+    "search_string",
+    "generate_signature",
+    "create_persistent_scan",
+    "persistent_scan_first_scan",
+    "persistent_scan_next_scan",
+    "persistent_scan_get_results",
+    "persistent_scan_destroy",
+    "start_scan",
+    "poll_scan",
+    "batch_read",
+    "sample_addresses"
+  ],
+  "sections": [
+    {
+      "id": "value-types-and-scan-options",
+      "title": "Value Types and Scan Options",
+      "content": "Cheat Engine supports scanning for byte (1B), word (2B), dword (4B), qword (8B), float (IEEE-754 32-bit), double (IEEE-754 64-bit), string (ASCII/UTF-16), and Array of Bytes (AOB with '??' wildcards). First scans support exact, unknown, between, bigger, and smaller. Subsequent next_scan calls narrow candidates using exact, between, bigger, smaller, increased, decreased, increased_by, decreased_by, changed, and unchanged.",
+      "key_points": [
+        "For 'between' scans, pass value2 or pass both bounds in value as 'min,max' (e.g. '99.5,100.5').",
+        "Unknown initial value scans (scan_option='unknown') snapshot memory per region; get_scan_results() cannot enumerate individual addresses until at least one next_scan() narrows them down.",
+        "Use 'unchanged' scans between game ticks to rapidly eliminate constantly changing timers and frame counters.",
+        "Use start_scan and poll_scan for long scans. Limit scope by module or inclusive bounds. Use alignment=\"1\" for packed values. Compare typed candidates with batch_read and sample_addresses."
+      ]
+    },
+    {
+      "id": "protection-filters-and-alignment",
+      "title": "Memory Protection Filters and Scan Scope",
+      "content": "Protection filter strings control which virtual memory pages are scanned. Each flag uses '+' (must have), '-' (must not have), or '*' (don't care) for Writable (W), Executable (X), and Copy-on-Write (C). Standard data scans default to '+W-C' (writable, non-copy-on-write heap/data pages), while code/AOB scans default to '+X' (executable code sections).",
+      "key_points": [
+        "'+W-C' avoids scanning read-only image sections and copy-on-write DLL pages, dramatically speeding up value scans.",
+        "'+X' restricts AOB scans to executable code pages; use aob_scan_module() or aob_scan_module_unique() to narrow further to a single DLL/EXE.",
+        "Most compiler-allocated integers and floats are 4-byte aligned, pointers on x64 are 8-byte aligned."
+      ]
+    },
+    {
+      "id": "aob-and-persistent-scans",
+      "title": "AOB Signatures and Persistent Scan Sessions",
+      "content": "Array of Bytes (AOB) scanning finds code or data patterns resilient to ASLR and minor updates by replacing variable displacements/immediates with '??' wildcards. Use generate_signature(address) to synthesize a unique AOB automatically. When tracking multiple independent targets concurrently (e.g., health and coordinates), use create_persistent_scan(name) with persistent_scan_* tools instead of overwriting the default single scan_all session.",
+      "key_points": [
+        "Always destroy persistent scans with persistent_scan_destroy(name) when finished to free CE memory.",
+        "Use aob_scan_module_unique() to verify a signature matches exactly once in the expected module before injecting."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Finding an Unknown Floating-Point Value (e.g. Health Bar)",
+      "steps": [
+        "Call scan_all(type='float', scan_option='unknown', protection='+W-C').",
+        "Trigger a decrease in-game and call next_scan(scan_type='decreased').",
+        "Wait a few seconds without changing the value and call next_scan(scan_type='unchanged') to eliminate noisy counters.",
+        "Repeat decreased/increased/unchanged until count <= 50, then inspect candidates with get_scan_results(offset=0, limit=50)."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Floating-point values displayed as integers in UI are rarely exact; exact float scans often miss them — use 'between' (e.g. '99,101') or 'unknown' + 'decreased'.",
+    "Some games store values encrypted/obfuscated (XOR'd, multiplied by 8, or split across fields); if exact scans fail, fall back to 'unknown' + 'changed'/'unchanged'.",
+    "CRITICAL BSOD PREVENTION: Ensure CE Settings -> Extra -> 'Query memory region routines' is DISABLED when DBVM or anti-cheat is active."
+  ]
+}

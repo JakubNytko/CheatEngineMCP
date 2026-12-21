@@ -1,0 +1,82 @@
+{
+  "id": "ce-auto-assembler",
+  "title": "Cheat Engine: Auto Assembler",
+  "category": "cheat-engine",
+  "summary": "Reference for Cheat Engine Auto Assembler scripts: [ENABLE]/[DISABLE] structure, alloc/dealloc, aobscanmodule, x64 near-jump allocation, labels, registersymbol, readmem, and embedded {$lua} security rules.",
+  "source": {
+    "title": "Cheat Engine: Auto Assembler",
+    "url": "https://wiki.cheatengine.org/index.php?title=Cheat_Engine:Auto_Assembler",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "auto-assembler",
+    "code-injection",
+    "aobscanmodule",
+    "alloc",
+    "registersymbol",
+    "hook",
+    "x64",
+    "readmem",
+    "asm"
+  ],
+  "related_tools": [
+    "auto_assemble",
+    "auto_assemble_check",
+    "create_script_record",
+    "set_memory_record_active",
+    "assemble_instruction",
+    "generate_code_injection_script",
+    "generate_api_hook_script",
+    "generate_signature",
+    "aob_scan_module_unique",
+    "register_symbol",
+    "unregister_symbol",
+    "prepare_hook"
+  ],
+  "sections": [
+    {
+      "id": "script-structure-and-commands",
+      "title": "Core Auto Assembler Directives",
+      "content": "Auto Assembler (AA) scripts assemble x86/x64 instructions directly into the target process. Scripts typically use [ENABLE] and [DISABLE] sections. Key directives: alloc(name, size[, preferedAddr]) allocates a code cave; dealloc(name) frees it in [DISABLE]; globalalloc(name, size) allocates shared named memory; label(name) declares local jump targets; registersymbol(name) / unregistersymbol(name) expose symbols across scripts and the cheat table; aobscanmodule(sym, module, pattern) locates code resiliently across updates; assert(addr, bytes) verifies expected bytes before patching; readmem(addr, size) copies original bytes safely.",
+      "key_points": [
+        "Always validate a script before running it with auto_assemble_check(script, enable=True) and enable=False.",
+        "Use generate_code_injection_script(address) or generate_api_hook_script(address, target) to obtain safe boilerplate.",
+        "Use assemble_instruction(line, address) to verify how a single instruction encodes before embedding it.",
+        "Use prepare_hook only on known x64 instruction starts. Its optional non-patching skeleton has syntax checks only. Verify both sections and exact restoration on an isolated fixture."
+      ]
+    },
+    {
+      "id": "x64-near-jump-and-cave-allocation",
+      "title": "x64 Near-Jump Range (±2 GB) and Instruction Boundaries",
+      "content": "In x64, a 5-byte relative JMP (E9 rel32) can only reach ±2 GB from the hook site. Passing the target address as the 3rd argument to alloc(newmem, 2048, hookSite) requests nearby memory without guaranteeing it. Allow for a 14-byte absolute jump (FF 25 00 00 00 00 <qword>). Overwritten bytes must cover complete instructions; pad any trailing leftover bytes with NOPs (90).",
+      "key_points": [
+        "RIP-relative instructions (e.g. 'mov rax, [rip+0x1234]') copied verbatim into a code cave will reference the wrong address unless re-encoded or resolved via absolute address.",
+        "Never leave partial instruction bytes after a JMP — verify exact instruction lengths with disassemble() or get_instruction_info()."
+      ]
+    },
+    {
+      "id": "embedded-lua-security",
+      "title": "Embedded {$lua} / LuaCall Security Gate",
+      "content": "Auto Assembler supports {$lua} ... {$asm} blocks and LuaCall(...) expressions that run Lua inside Cheat Engine. Under the default CE_MCP_PROFILE=analyze profile, pure assembly Auto Assembler scripts are allowed, while scripts containing {$lua}, {$luacode}, or LuaCall() are blocked by BOTH auto_assemble and auto_assemble_check unless CE_MCP_ALLOW_LUA_EXEC=1 (or CE_MCP_PROFILE=full) is explicitly enabled.",
+      "key_points": [
+        "Prefer pure Auto Assembler directives (aobscanmodule, alloc, readmem, registersymbol) so scripts work under the default 'analyze' security profile."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Safe Update-Resilient Code Injection",
+      "steps": [
+        "Disassemble the target site with disassemble(address, count=10) to check instruction boundaries and RIP-relative operands.",
+        "Generate a unique AOB signature with generate_signature(address) and confirm uniqueness with aob_scan_module_unique().",
+        "Draft an AA script using aobscanmodule, alloc(newmem, 2048, sym), registersymbol, and a clean [DISABLE] block restoring original bytes via db / readmem.",
+        "Validate syntax with auto_assemble_check(script, enable=True) before executing with auto_assemble(script)."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Omitting the 3rd parameter in alloc(newmem, size, target) on x64 may allocate >2 GB away, requiring a 14-byte jump that clobbers more instructions.",
+    "Copying RIP-relative instructions into a distant code cave without adjusting the displacement causes crashes or wrong reads.",
+    "Forgetting unregistersymbol() and dealloc() in [DISABLE] leaks memory and causes symbol collisions on re-enable."
+  ]
+}

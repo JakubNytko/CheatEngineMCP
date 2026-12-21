@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cheatengine-mcp-bridge"
+version = "12.0.0"
+description = "Model Context Protocol (MCP) bridge connecting AI agents to Cheat Engine on Windows."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["cheat-engine", "mcp", "model-context-protocol", "reverse-engineering", "debugging"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Debuggers",
+]
+dependencies = [
+    "mcp>=2.4,<3",
+    "anyio>=4.9",
+]
+
+[project.optional-dependencies]
+windows = [
+    "pywin32>=306; sys_platform == 'win32'",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/miscusi-peek/cheatengine-mcp-bridge"
+Repository = "https://github.com/miscusi-peek/cheatengine-mcp-bridge"
+Documentation = "https://github.com/miscusi-peek/cheatengine-mcp-bridge/blob/main/docs/README.md"
+
+[project.scripts]
+ce-mcp-server = "mcp_cheatengine:mcp.run"
+ce-tcp-relay = "ce_tcp_relay:main"
+ce-mcp-check = "check_connection:main"
+
+[tool.setuptools]
+package-dir = { "" = "MCP_Server" }
+py-modules = ["mcp_cheatengine", "bridge_policy", "bridge_protocol", "ce_tcp_relay", "check_connection"]
+script-files = ["check-connection.py"]
+
+[tool.setuptools.packages.find]
+where = ["MCP_Server"]
+include = ["knowledge*"]
+
+[tool.setuptools.package-data]
+knowledge = ["topics/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["MCP_Server/tests"]
+python_files = ["test_*.py"]

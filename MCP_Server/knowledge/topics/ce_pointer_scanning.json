@@ -1,0 +1,80 @@
+{
+  "id": "ce-pointer-scanning",
+  "title": "Cheat Engine: Pointer Scanning & Pointer Walk-Back",
+  "category": "cheat-engine",
+  "summary": "How dynamic memory addresses are anchored via multi-level pointer chains back to static module bases, covering both manual pointer walk-back and pointer rescanning across restarts.",
+  "source": {
+    "title": "Help File: Pointer scan",
+    "url": "https://wiki.cheatengine.org/index.php?title=Help_File:Pointer_scan",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "pointer-scan",
+    "pointer-chain",
+    "static-address",
+    "multi-level-pointer",
+    "walk-back",
+    "aslr",
+    "offsets"
+  ],
+  "related_tools": [
+    "read_pointer",
+    "read_pointer_chain",
+    "create_pointer_record",
+    "analyze_pointer_access",
+    "validate_pointer_chains",
+    "pointer_rescan",
+    "set_data_breakpoint",
+    "start_dbvm_watch",
+    "scan_all",
+    "get_address_info",
+    "enum_modules",
+    "scan_pointers_to"
+  ],
+  "sections": [
+    {
+      "id": "pointer-chain-fundamentals",
+      "title": "Static Bases vs. Dynamic Pointer Chains",
+      "content": "Heap-allocated objects move every time a level reloads or the process restarts. A stable pointer chain starts from a static address inside a loaded module (e.g. 'game.exe+0x1A2B30', shown green in CE) and dereferences a sequence of offsets: [[base + offset0] + offset1] + offset2. Because of Windows ASLR, always express the root base as 'module.exe+RVA' rather than a raw absolute address.",
+      "key_points": [
+        "Pointer width is 8 bytes (qword) on x64 and 4 bytes (dword) on x86.",
+        "Use get_address_info(addr) to check whether a candidate base address falls inside a static loaded module.",
+        "Use read_pointer_chain(base, offsets) to verify every intermediate dereference step.",
+        "Use scan_pointers_to(target) for one level. A static candidate describes the storage address. Walk back from dynamic storage and revalidate after restart. Each page rescans."
+      ]
+    },
+    {
+      "id": "pointer-walk-back-methodology",
+      "title": "Pointer Walk-Back Using Breakpoints and analyze_pointer_access",
+      "content": "Pointer walk-back finds pointer chains deterministically without huge brute-force pointer maps: (1) Place a read/write watchpoint on the dynamic address, (2) Capture the accessing instruction and registers (e.g. 'mov eax, [rbx+0x120]'), (3) Call analyze_pointer_access(instruction, registers, accessed_address) to extract the struct base address (RBX) and displacement (+0x120), (4) Scan memory for that base address as a pointer (qword on x64, dword on x86) via scan_all(), and (5) Repeat upward until a candidate lives inside a static module (module+offset).",
+      "key_points": [
+        "analyze_pointer_access() is pure offline analysis and outputs next_scan_value directly for the next walk-back level.",
+        "Prefer shorter chains (1-4 levels) with small positive offsets (0x0 to 0x2000) rooted in the main game executable or engine DLL."
+      ]
+    },
+    {
+      "id": "validation-and-rescanning",
+      "title": "Validating Candidate Chains Across Restarts",
+      "content": "A single session often yields many coincidental pointer paths that point to the target address. Save candidate chains as [{base, offsets}] and call validate_pointer_chains(chains, new_target) after a level reload or process restart. True structural pointer chains continue resolving to the new target address, while coincidental paths break. pointer_rescan requires the gui group or full discovery and can block the GUI. Prefer validate_pointer_chains.",
+      "key_points": [
+        "validate_pointer_chains() supports up to 5000 candidate chains per call and returns only matches by default to save tokens.",
+        "Avoid chains rooted in thread stacks (THREADSTACK) unless no module-static root exists."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Deterministic Pointer Walk-Back via MCP",
+      "steps": [
+        "Find a candidate address on an authorized fixture.",
+        "Run scan_pointers_to with that target. Use the returned storage address for the next level.",
+        "Record module-relative storage and top-down offsets. Reacquire the target and use validate_pointer_chains after restart."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Using raw absolute addresses instead of 'module+offset' breaks immediately on restart due to ASLR.",
+    "Scanning for pointers with type='dword' on a 64-bit target truncates upper address bits and misses valid x64 pointers.",
+    "Negative offsets or very large offsets (>0x10000) usually indicate a coincidental pointer path rather than a real struct member."
+  ]
+}

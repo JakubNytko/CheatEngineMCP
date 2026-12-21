@@ -1,0 +1,81 @@
+{
+  "id": "win-virtual-address-spaces",
+  "title": "Windows Virtual Address Spaces (x86 & x64)",
+  "category": "windows-memory",
+  "summary": "How Windows partitions virtual address space between user mode and kernel mode, canonical x64 addresses, per-process page tables (CR3), ASLR, and virtual-to-physical translation.",
+  "source": {
+    "title": "Virtual Address Spaces — Windows Drivers",
+    "url": "https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces",
+    "publisher": "Microsoft Learn"
+  },
+  "tags": [
+    "virtual-memory",
+    "address-space",
+    "user-mode",
+    "kernel-mode",
+    "x64",
+    "x86",
+    "cr3",
+    "page-tables",
+    "aslr",
+    "canonical-address"
+  ],
+  "related_tools": [
+    "get_process_info",
+    "enum_modules",
+    "enum_memory_regions_full",
+    "get_address_info",
+    "get_physical_address",
+    "dbk_get_cr3",
+    "read_process_memory_cr3",
+    "write_process_memory_cr3",
+    "get_physical_address_cr3",
+    "map_memory",
+    "unmap_memory"
+  ],
+  "sections": [
+    {
+      "id": "user-vs-kernel-partitioning",
+      "title": "User-Mode vs. Kernel-Mode Address Ranges",
+      "content": "Every Windows process has its own private user-mode virtual address space, while system space (kernel, HAL, drivers, paged/non-paged pools) is mapped into the upper half. On 32-bit Windows, user space is 2 GB (0x00000000–0x7FFFFFFF; up to 3 GB with /3GB or 4 GB under WOW64 with IMAGE_FILE_LARGE_ADDRESS_AWARE). On 64-bit Windows (x64), user space spans 128 TB (0x0000000000000000–0x00007FFFFFFFFFFF) and kernel space occupies 0xFFFF800000000000–0xFFFFFFFFFFFFFFFF. Addresses between 0x0000800000000000 and 0xFFFF7FFFFFFFFFFF are non-canonical and trigger a General Protection Fault (#GP) if dereferenced.",
+      "key_points": [
+        "Null-page guard: 0x00000000–0x0000FFFF (lowest 64 KB) is always unmapped to catch NULL pointer dereferences.",
+        "Valid x64 user-mode pointers almost always lie in 0x0000000000010000..0x00007FFFFFFFFFFF — use this range as a sanity filter when dissecting structures.",
+        "Kernel addresses (0xFFFF...) cannot be read via standard ReadProcessMemory; they require DBK/DBVM kernel mode."
+      ]
+    },
+    {
+      "id": "page-tables-and-cr3",
+      "title": "Per-Process Page Tables, CR3, and Physical Translation",
+      "content": "The CPU MMU translates virtual addresses to physical RAM addresses using a multi-level page table (PML4 -> PDPT -> PD -> PT on x64) rooted at the physical address stored in the CR3 control register. Each process has its own CR3, so identical virtual addresses in two different processes map to completely separate physical pages (except shared memory/DLL image pages). With DBK or DBVM loaded, dbk_get_cr3() reads the process's CR3, get_physical_address() / get_physical_address_cr3() translates VA -> PA, and read_process_memory_cr3() reads memory directly through the page table.",
+      "key_points": [
+        "CR3-based reads bypass user-mode/OS API hooks on ReadProcessMemory.",
+        "Physical pages can be swapped out (paged to disk) if not resident — a valid virtual address may have no physical address until touched."
+      ]
+    },
+    {
+      "id": "aslr-and-module-bases",
+      "title": "ASLR and Module Base Relocation",
+      "content": "Address Space Layout Randomization (ASLR) randomizes executable, DLL, heap, and stack base addresses on each boot or process launch. Because absolute addresses change, always anchor references relative to a module name (e.g. 'game.exe+0x12340') using enum_modules() and get_address_info(), or locate code via AOB signatures.",
+      "key_points": [
+        "In Cheat Engine, 'module.dll+offset' automatically resolves to the current randomized base + offset.",
+        "Check targetIs64Bit / get_process_info().is_64bit to distinguish native x64 processes from 32-bit WOW64 processes."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Mapping a Target Process's Virtual Memory Layout",
+      "steps": [
+        "Call get_process_info() to determine architecture (x86 vs x64) and main module base.",
+        "Call enum_modules() to inspect loaded EXE/DLL image ranges.",
+        "Call enum_memory_regions_full(offset=0, limit=100) to inspect committed heaps, stacks, and mapped sections.",
+        "Use get_address_info(addr) to classify whether any discovered address belongs to a static module or dynamic heap."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Treating a non-canonical x64 integer (e.g. 0xCCCCCCCCCCCCCCCC or 0xBAADF00DBAADF00D) as a pointer leads to failed reads.",
+    "Assuming 0x00400000 or 0x140000000 is always the main module base fails whenever ASLR is enabled."
+  ]
+}

@@ -10,18 +10,26 @@ Enhanced test suite with:
 - Proper SKIPPED vs PASSED distinction
 - analyze_function and find_call_references tests
 
-This test suite is designed to give 100% confidence in MCP bridge reliability.
+Run only in an empty CE session attached to an owned, disposable test process.
 """
 
+import xml.etree.ElementTree as ET
+import pywintypes
 import win32file
+import winerror
 import struct
 import json
 import time
 import sys
+from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List, Callable
 
-PIPE_NAME = r"\\.\pipe\CE_MCP_Bridge_v99"
-MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from bridge_protocol import MAX_FRAME_SIZE_BYTES as MAX_RESPONSE_BYTES, PIPE_NAME
+
 EXPECTED_VERSION_PREFIX = "12."
 
 class TestResult:
@@ -35,24 +43,49 @@ class MCPTestClient:
         self.request_id = 0
         
     def connect(self) -> bool:
-        try:
-            self.handle = win32file.CreateFile(
-                PIPE_NAME,
-                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                0, None,
-                win32file.OPEN_EXISTING,
-                0, None
-            )
-            print(f"✓ Connected to {PIPE_NAME}")
-            return True
-        except Exception as e:
-            print(f"✗ Connection failed: {e}")
-            return False
-    
+        # PipeWorker destroys the previous client's pipe and waits 50 ms
+        # before creating the next one. Only retry opening, never a request.
+        delays = (0.025, 0.05, 0.1, 0.2)
+        for attempt in range(len(delays) + 1):
+            try:
+                self.handle = win32file.CreateFile(
+                    PIPE_NAME,
+                    win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                    0, None,
+                    win32file.OPEN_EXISTING,
+                    0, None
+                )
+                print(f"✓ Connected to {PIPE_NAME}")
+                return True
+            except pywintypes.error as exc:
+                if (exc.winerror not in (winerror.ERROR_PIPE_BUSY, winerror.ERROR_FILE_NOT_FOUND)
+                        or attempt == len(delays)):
+                    print(f"✗ Connection failed: {exc}")
+                    return False
+                time.sleep(delays[attempt])
+
+    def _read_exact(self, size: int) -> bytes:
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            _, chunk = win32file.ReadFile(self.handle, remaining)
+            if not chunk:
+                raise RuntimeError(f"Pipe closed early: expected {size} bytes, got {size - remaining}")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def send_command(self, method: str, params: Optional[dict] = None) -> dict:
         if not self.handle:
             raise RuntimeError("Not connected to MCP bridge")
 
+        if getattr(self, "fixture_pid", None) and method.startswith((
+            "write_", "allocate_", "free_", "set_", "create_", "delete_", "remove_", "clear_",
+            "start_dbvm_", "trace_access_", "stop_dbvm_",
+        )):
+            actual = self.send_command("ping").get("result", {}).get("process_id")
+            if actual != self.fixture_pid:
+                raise RuntimeError("Refusing to modify a different test process")
         if params is None:
             params = {}
         
@@ -64,27 +97,24 @@ class MCPTestClient:
             "id": self.request_id
         }
         
-        data = json.dumps(request).encode('utf-8')
+        data = json.dumps(request, ensure_ascii=False).encode('utf-8')
         header = struct.pack('<I', len(data))
-        win32file.WriteFile(self.handle, header)
-        win32file.WriteFile(self.handle, data)
+        win32file.WriteFile(self.handle, header + data)
         
-        _, resp_header = win32file.ReadFile(self.handle, 4)
-        if len(resp_header) < 4:
-            raise RuntimeError("Incomplete response header from bridge")
-
+        resp_header = self._read_exact(4)
         resp_len = struct.unpack('<I', resp_header)[0]
         if resp_len <= 0 or resp_len > MAX_RESPONSE_BYTES:
             raise RuntimeError(f"Invalid response length: {resp_len}")
 
-        _, resp_data = win32file.ReadFile(self.handle, resp_len)
-        if len(resp_data) < resp_len:
-            raise RuntimeError(f"Incomplete response body: expected {resp_len}, got {len(resp_data)}")
+        resp_data = self._read_exact(resp_len)
 
         try:
-            return json.loads(resp_data.decode('utf-8'))
+            resp = json.loads(resp_data.decode('utf-8'))
         except json.JSONDecodeError as e:
             raise RuntimeError(f"Invalid JSON response: {e}") from e
+        if isinstance(resp, dict) and resp.get("id") not in (None, self.request_id):
+            raise RuntimeError(f"Response ID mismatch: expected {self.request_id}, got {resp.get('id')}")
+        return resp
     
     def close(self):
         if self.handle:
@@ -323,7 +353,159 @@ def version_check(expected_prefix: str):
 # MAIN TEST SUITE
 # ============================================================================
 
+def bounded_checks(client, tests, addr, entry, x64, pointer, pid, dbvm_allowed):
+    """Use only the suite-owned scratch area and temporary records."""
+    def command(name, **args):
+        r = client.send_command(name, args).get("result", {})
+        if not r.get("success"):
+            raise RuntimeError(f"{name}: {r.get('error_code')} {r.get('error')}")
+        return r
+
+    def check(name, run, skip=None):
+        case = tests["bounded_" + name] = TestCase(name, name)
+        if skip:
+            case.result = TestResult.SKIPPED
+            print(f"SKIPPED {name}: {skip}")
+            return
+        start = time.monotonic()
+        try:
+            if command("ping")["process_id"] != pid:
+                raise RuntimeError("Fixture changed")
+            run()
+            case.result = TestResult.PASSED
+            print(f"PASS {name} ({time.monotonic() - start:.3f}s)")
+        except Exception as exc:
+            case.result = TestResult.FAILED
+            case.validation_errors.append(str(exc))
+            print(f"FAIL {name}: {exc}")
+
+    def scans():
+        value = 0x52455751
+        for pos in (128, 160, 173, 256):
+            command("write_memory", address=hex(addr + pos), bytes=list(value.to_bytes(4, "little")))
+        bounds = dict(start_address=hex(addr + 144), stop_address=hex(addr + 255), value=str(value))
+        job = command("start_scan", **bounds)
+        assert command("ping")["scan_id"] == job["scan_id"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status = command("poll_scan", scan_id=job["scan_id"])
+            if status["status"] == "completed":
+                break
+            time.sleep(.05)
+        assert status.get("count") == 1, status
+        for align, expected in (("4", 1), ("1", 2)):
+            elapsed = []
+            for _ in range(3):
+                start = time.monotonic()
+                result = command("scan_all", alignment=align, **bounds)
+                elapsed.append(time.monotonic() - start)
+                assert result["count"] == expected, result
+            print(f"alignment={align} count={expected} median_ms={sorted(elapsed)[1]*1000:.1f}")
+        assert command("next_scan", scan_type="unchanged")["count"] == 2
+
+        edge = dict(value=str(value), alignment="1", start_address=hex(addr + 161),
+                    stop_address=hex(addr + 176))
+        assert command("scan_all", **edge)["count"] == 1
+        assert int(command("get_scan_results")["results"][0]["address"], 16) == addr + 173
+        assert command("next_scan", scan_type="unchanged")["count"] == 1
+        edge["stop_address"] = hex(addr + 175)
+        assert command("scan_all", **edge)["count"] == 0
+
+    def types():
+        for kind, fmt, value in (
+            ("byte", "B", 201), ("word", "H", 32123), ("dword", "I", 777777),
+            ("qword", "Q", 9876543210), ("float", "f", 3.25), ("double", "d", 5.125),
+            ("string", "6s", b"sample"),
+        ):
+            data = list(struct.pack("<" + fmt, value))
+            start = addr + 512
+            command("write_memory", address=hex(start), bytes=data)
+            scope = dict(start_address=hex(start), stop_address=hex(start + len(data) - 1))
+            result = command("scan_all", type=kind, value="sample" if kind == "string" else str(value), **scope)
+            assert result["count"] == 1, (kind, result)
+            page = command("get_scan_results")
+            assert int(page["results"][0]["address"], 16) == start, kind
+        command("scan_all", scan_option="unknown", start_address=hex(addr), stop_address=hex(addr + 1023))
+        first = command("get_scan_results")
+        assert first["unknown_initial_value"] and not first["enumerable"] and first["results"] == []
+        assert command("next_scan", scan_type="unchanged")["count"] > 0
+
+    def reads():
+        item = {"address": hex(addr + 32), "type": "float"}
+        before = client.request_id
+        batch = command("batch_read", entries=[item] * 15)
+        assert client.request_id == before + 1
+        assert batch["returned"] == 15 and all(row["value"] == 3.25 for row in batch["results"])
+        sample = command("sample_addresses", entries=[item], duration_ms=300)["results"][0]
+        assert sample["min"] == sample["max"] == 3.25 and sample["changes"] == 0
+
+    def pointers():
+        previous = command("ping").get("last_scan_count")
+        result = command("scan_pointers_to", target=hex(pointer), max_offset=0)
+        assert any(row.get("value") and int(row["value"], 16) == pointer for row in result["results"])
+        assert command("ping").get("last_scan_count") == previous
+
+    def review():
+        before = command("read_memory", address=hex(entry), size=32)["bytes"]
+        result = command("prepare_hook", address=hex(entry))
+        assert result["covered_bytes"] >= 5 and result["validated"] == ("skeleton" in result)
+        assert command("read_memory", address=hex(entry), size=32)["bytes"] == before
+
+    def trace():
+        result = command("trace_access_once", address=hex(addr + 96), duration_ms=200)
+        if not dbvm_allowed:
+            assert result["backend"] == "hardware"
+        assert result["hit_count"] == len(result["hits"])
+        after = command("ping")
+        assert after["active_breakpoints"] == after["active_dbvm_watches"] == 0
+
+    def expiry():
+        bp = command("set_data_breakpoint", address=hex(addr + 64), timeout_ms=1000)
+        try:
+            assert bp["slot"] == 1 and bp["timeout_ms"] == 1000
+            time.sleep(1.3)
+            assert command("ping")["active_breakpoints"] == 0
+        finally:
+            if command("ping")["active_breakpoints"]:
+                command("remove_breakpoint", id=bp["id"])
+
+    def export():
+        output = command("export_table_xml")
+        xml = output["xml"]
+        assert output["size_bytes"] == len(xml.encode("utf-8"))
+        root = ET.fromstring(xml)
+        assert root.tag == "CheatTable"
+        group = root.find("./CheatEntries/CheatEntry")
+        assert group is not None and "__MCP_TEST_GROUP__Ω" in group.findtext("Description", "")
+        children = {row.findtext("Description", "").strip('"'): row
+                    for row in group.findall("./CheatEntries/CheatEntry")}
+        script = children["__MCP_TEST_SCRIPT__"].findtext("AssemblerScript", "")
+        assert script.strip().splitlines() == ["[ENABLE]", "[DISABLE]"]
+        assert "__MCP_TEST_PTR__" in children
+
+    no_buffer = None if addr else "Missing scratch buffer"
+    check("scans", scans, no_buffer)
+    check("types", types, no_buffer)
+    check("reads", reads, no_buffer)
+    check("pointers", pointers, None if pointer else "No pointer fixture")
+    check("review", review, None if x64 and entry else "Requires x64 entry")
+    check("expiry", expiry, no_buffer)
+    ping = tests["ping"].response
+    trace_skip = no_buffer
+    if ping.get("dbvm_loaded") and not dbvm_allowed:
+        trace_skip = "Kernel policy or DBK preflight"
+    elif not dbvm_allowed and not client.send_command("debug_is_debugging").get("result", {}).get("is_debugging"):
+        trace_skip = "No active debugger"
+    check("trace", trace, trace_skip)
+    records = tests["v12_create_script_record"].result == TestResult.PASSED
+    check("xml", export, None if records else "Missing synthetic table")
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError("Live validation requires Python assertions")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     print("=" * 70)
     print("MCP BRIDGE COMPREHENSIVE TEST SUITE v3")
     print("Enhanced with data validation and correctness checks")
@@ -335,6 +517,7 @@ def main():
     
     all_tests: Dict[str, TestCase] = {}
     allocated_regions: List[int] = []
+    cleanup_errors = []
     
     # =========================================================================
     # CATEGORY 1: Basic & Utility Commands
@@ -361,9 +544,30 @@ def main():
             has_field("success", bool),
             has_field("process_id", int),
             field_in_range("process_id", 1, 0xFFFFFFFF),  # Valid PID range
+            has_field("is_64bit", bool),
+            arch_is_valid(),
         ]
     )
-    
+
+    # Run ping + get_process_info first so we know active security_policy and architecture
+    all_tests["ping"].run(client)
+    all_tests["get_process_info"].run(client)
+
+    baseline = all_tests["ping"].response or {}
+    if (baseline.get("query_memory_region_routines") is not False
+            or not baseline.get("process_id")
+            or baseline["process_id"] != (all_tests["get_process_info"].response or {}).get("process_id")
+            or baseline.get("active_breakpoints") or baseline.get("active_dbvm_watches")
+            or client.send_command("get_address_list").get("result", {}).get("total") != 0):
+        print("Live preflight failed. Use an isolated, empty table and a disposable target with kernel query routines off.")
+        client.close()
+        return False
+
+    client.fixture_pid = baseline["process_id"]
+    _sec_policy = (all_tests["ping"].response or {}).get("security_policy", {})
+    _lua_allowed = _sec_policy.get("allow_lua_exec", False)
+    _lua_skip = None if _lua_allowed else "Lua execution disabled by security policy (set CE_MCP_ALLOW_LUA_EXEC=1 or CE_MCP_PROFILE=full)"
+
     all_tests["evaluate_lua_simple"] = TestCase(
         "Evaluate Lua (2+2)", "evaluate_lua",
         params={"code": "return 2 + 2"},
@@ -372,7 +576,8 @@ def main():
             field_equals("success", True),
             has_field("result", str),
             field_equals("result", "4"),  # Exact result validation!
-        ]
+        ],
+        skip_reason=_lua_skip,
     )
     
     all_tests["evaluate_lua_complex"] = TestCase(
@@ -382,7 +587,8 @@ def main():
             has_field("success", bool),
             field_equals("success", True),
             has_field("result", str),
-        ]
+        ],
+        skip_reason=_lua_skip,
     )
     
     all_tests["evaluate_lua_targetIs64Bit"] = TestCase(
@@ -395,11 +601,12 @@ def main():
             # Result should be "true" or "false"
             lambda r: (r.get("result") in ["true", "false"], 
                       f"Expected 'true' or 'false', got '{r.get('result')}'"),
-        ]
+        ],
+        skip_reason=_lua_skip,
     )
     
-    # Run Category 1
-    for test in ["ping", "get_process_info", "evaluate_lua_simple", "evaluate_lua_complex", "evaluate_lua_targetIs64Bit"]:
+    # Run remaining Category 1 tests
+    for test in ["evaluate_lua_simple", "evaluate_lua_complex", "evaluate_lua_targetIs64Bit"]:
         all_tests[test].run(client)
 
     # UNIT-24: analyze_pointer_access is pure (no attached process required).
@@ -415,9 +622,8 @@ def main():
     )
     all_tests["analyze_pointer_access"].run(client)
 
-    # Get arch info for later tests
-    arch_result = client.send_command("evaluate_lua", {"code": "return tostring(targetIs64Bit())"})
-    is_64bit = arch_result.get("result", {}).get("result") == "true"
+    # Get arch info directly from get_process_info (works even when allow_lua_exec=False)
+    is_64bit = bool((all_tests["get_process_info"].response or {}).get("is_64bit", True))
     print(f"\n[Target Architecture: {'x64' if is_64bit else 'x86'}]")
     
     # =========================================================================
@@ -451,12 +657,14 @@ def main():
     
     all_tests["aob_scan"] = TestCase(
         "AOB Scan (MZ header)", "aob_scan",
-        params={"pattern": "4D 5A 90 00", "limit": 5},
+        # PE headers are typically read-only. The default +X filter excludes them.
+        params={"pattern": "4D 5A 90 00", "protection": "*X", "limit": 5},
         validators=[
             has_field("success", bool),
             has_field("count", int),
             has_field("addresses", list),
             array_not_empty("addresses"),
+            lambda r: (r["count"] == len(r["addresses"]), "AOB count differs from returned matches"),
         ]
     )
     
@@ -599,17 +807,17 @@ def main():
         entry_point = module_base + 0x1000
         print(f"[Using fallback code address {hex(entry_point)}]")
 
-    # Build a deterministic pointer-chain fixture in target memory.
-    # This avoids flaky failures when using arbitrary module addresses as pointers.
+    # Build a deterministic pointer-chain fixture in target memory via allocate_memory
+    # (works under default CE_MCP_PROFILE=analyze without requiring allow_lua_exec).
     pointer_chain_base = None
     pointer_chain_setup_error = "pointer-chain setup not attempted"
     if module_base:
         try:
             alloc_chain_resp = client.send_command(
-                "evaluate_lua",
-                {"code": "return string.format('0x%X', allocateMemory(16))"},
+                "allocate_memory",
+                {"size": 16, "protection": "rw"},
             )
-            alloc_chain_hex = alloc_chain_resp.get("result", {}).get("result", "")
+            alloc_chain_hex = alloc_chain_resp.get("result", {}).get("address", "")
             if alloc_chain_hex.startswith(("0x", "0X")):
                 pointer_chain_base = int(alloc_chain_hex, 16)
                 allocated_regions.append(pointer_chain_base)
@@ -628,7 +836,7 @@ def main():
                     pointer_chain_setup_error = write_ptr_resp.get("result", {}).get("error", "write_integer failed")
                     pointer_chain_base = None
             else:
-                pointer_chain_setup_error = "allocateMemory did not return a hex address"
+                pointer_chain_setup_error = alloc_chain_resp.get("result", {}).get("error", "allocate_memory did not return a hex address")
         except Exception as e:
             pointer_chain_setup_error = str(e)
     
@@ -686,26 +894,37 @@ def main():
     # =========================================================================
     # UNIT-24: validate_pointer_chains (derive a real chain, then validate it)
     # =========================================================================
-    print("\n" + "=" * 70)
-    print("Testing: validate_pointer_chains (derived)")
-    print("=" * 70)
+    _vpc_derived_target = None
+    _vpc_skip = None
     if pointer_chain_base:
         rpc = client.send_command("read_pointer_chain", {"base": hex(pointer_chain_base), "offsets": [0]}).get("result", {})
-        derived_target = rpc.get("final_address")
-        if derived_target:
-            vr = client.send_command("validate_pointer_chains", {
-                "chains": [
-                    {"base": hex(pointer_chain_base), "offsets": [0]},
-                    {"base": hex(pointer_chain_base), "offsets": [0x7FFFFFF0]},  # resolves elsewhere (not a match)
-                ],
-                "target": derived_target,
-            }).get("result", {})
-            ok = vr.get("matched", 0) >= 1 and any(m.get("final_address") == derived_target for m in vr.get("matches", []))
-            print("✓ PASSED" if ok else f"✗ FAILED: {vr}")
-        else:
-            print(f"⊘ SKIPPED: could not derive a target via read_pointer_chain ({rpc})")
+        _vpc_derived_target = rpc.get("final_address")
+        if not _vpc_derived_target:
+            _vpc_skip = f"could not derive a target via read_pointer_chain ({rpc})"
     else:
-        print(f"⊘ SKIPPED: pointer-chain fixture unavailable ({pointer_chain_setup_error})")
+        _vpc_skip = f"pointer-chain fixture unavailable ({pointer_chain_setup_error})"
+
+    all_tests["validate_pointer_chains"] = TestCase(
+        "validate_pointer_chains (derived)",
+        "validate_pointer_chains",
+        params={
+            "chains": [
+                {"base": hex(pointer_chain_base) if pointer_chain_base else "0x0", "offsets": [0]},
+                {"base": hex(pointer_chain_base) if pointer_chain_base else "0x0", "offsets": [0x7FFFFFF0]},
+            ],
+            "target": _vpc_derived_target or "0x0",
+        },
+        validators=[
+            field_equals("success", True),
+            lambda r: (r.get("matched", 0) >= 1, f"Expected matched >= 1, got {r.get('matched')}"),
+            lambda r: (
+                any(m.get("final_address") == _vpc_derived_target for m in r.get("matches", [])),
+                f"Expected target {_vpc_derived_target} in matches: {r.get('matches')}",
+            ),
+        ],
+        skip_reason=_vpc_skip,
+    )
+    all_tests["validate_pointer_chains"].run(client)
 
     # =========================================================================
     # CATEGORY 5: Reference Finding
@@ -916,8 +1135,13 @@ def main():
     print("=" * 70)
     print("Note: These require DBVM/DBK driver to be loaded in CE.")
     
+    # Do not probe a driver or start DBVM watches under an unprivileged policy.
+    kernel_skip = None if _sec_policy.get("allow_kernel") is True else "Kernel access disabled by security policy"
+    if not kernel_skip and not (baseline.get("dbk_loaded") and baseline.get("dbvm_loaded")):
+        kernel_skip = "DBK and DBVM are not both active"
     all_tests["get_physical_address"] = TestCase(
         "Get Physical Address", "get_physical_address",
+        skip_reason=kernel_skip,
         params={"address": hex(module_base)},
         validators=[
             has_field("success", bool),
@@ -928,12 +1152,12 @@ def main():
         ]
     )
     
-    # Run get_physical_address first to check if DBVM is available
+    # Translation is an additional check after verifying both initialization flags.
     all_tests["get_physical_address"].run(client)
     
-    # Check if DBVM is available based on physical address test
-    dbvm_available = (all_tests["get_physical_address"].result == TestResult.PASSED and 
-                      all_tests["get_physical_address"].response.get("success"))
+    dbvm_available = (kernel_skip is None
+                      and all_tests["get_physical_address"].result == TestResult.PASSED
+                      and all_tests["get_physical_address"].response.get("success"))
     
     if dbvm_available:
         print(f"\n[DBVM detected - running full DBVM watch tests with cleanup]")
@@ -970,18 +1194,18 @@ def main():
         all_tests["stop_dbvm_watch"].run(client)
         
     else:
-        print(f"\n[DBVM not detected - skipping watch tests]")
+        print(f"\n[{kernel_skip or 'DBVM not detected'} - skipping watch tests]")
         
         all_tests["start_dbvm_watch"] = TestCase(
             "Start DBVM Watch", "start_dbvm_watch",
             params={"address": hex(module_base), "mode": "w"},
-            skip_reason="DBVM not loaded (get_physical_address failed)"
+            skip_reason=kernel_skip or "DBVM not loaded (get_physical_address failed)"
         )
         
         all_tests["stop_dbvm_watch"] = TestCase(
             "Stop DBVM Watch", "stop_dbvm_watch",
             params={"address": hex(module_base)},
-            skip_reason="DBVM not loaded (no active watch)"
+            skip_reason=kernel_skip or "DBVM not loaded (no active watch)"
         )
         
         all_tests["start_dbvm_watch"].run(client)
@@ -1012,14 +1236,14 @@ def main():
         print("UNIT-24: Write Operations")
         print("=" * 70)
 
-        # Allocate a 1 KiB scratch buffer via Lua so we can safely write to it.
+        # Allocate a 1 KiB scratch buffer via allocate_memory (works under default analyze profile).
         _scratch_addr = None
         if _proc_ok:
             _alloc_resp = client.send_command(
-                "evaluate_lua",
-                {"code": "return string.format('0x%X', allocateMemory(1024))"}
+                "allocate_memory",
+                {"size": 1024, "protection": "rw"}
             )
-            _alloc_val = _alloc_resp.get("result", {}).get("result", "")
+            _alloc_val = _alloc_resp.get("result", {}).get("address", "")
             if _alloc_val.startswith("0x") or _alloc_val.startswith("0X"):
                 try:
                     _scratch_addr = int(_alloc_val, 16)
@@ -1027,11 +1251,12 @@ def main():
                 except ValueError:
                     pass
 
-        _write_skip = None if _scratch_addr else "No process attached or allocateMemory failed"
-        # Pre-compute stable hex strings for the three scratch offsets used below.
+        _write_skip = None if _scratch_addr else "No process attached or allocate_memory failed"
+        # Pre-compute stable hex strings for the scratch offsets used below.
         _scratch_hex0 = hex(_scratch_addr) if _scratch_addr else "0x0"
         _scratch_hex4 = hex(_scratch_addr + 4) if _scratch_addr else "0x0"
         _scratch_hex8 = hex(_scratch_addr + 8) if _scratch_addr else "0x0"
+        _scratch_hex32 = hex(_scratch_addr + 32) if _scratch_addr else "0x0"
 
         def _cascaded_skip(parent_key, parent_skip, failure_msg):
             """Return parent_skip if already set; else check parent result."""
@@ -1114,6 +1339,30 @@ def main():
             skip_reason=_cascaded_skip("u24_write_string", _write_skip, "write_string failed"),
         )
         all_tests["u24_write_string_readback"].run(client)
+
+        all_tests["u24_write_float"] = TestCase(
+            "Unit-24 Write Float (3.25)", "write_integer",
+            params={"address": _scratch_hex32, "value": 3.25, "type": "float"},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+            ],
+            skip_reason=_write_skip,
+        )
+        all_tests["u24_write_float"].run(client)
+
+        all_tests["u24_write_float_readback"] = TestCase(
+            "Unit-24 Write Float readback (verify 3.25)", "read_integer",
+            params={"address": _scratch_hex32, "type": "float"},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                lambda r: (abs(float(r.get("value", 0.0)) - 3.25) < 1e-4,
+                           f"Expected ~3.25, got {r.get('value')}"),
+            ],
+            skip_reason=_cascaded_skip("u24_write_float", _write_skip, "write_float failed"),
+        )
+        all_tests["u24_write_float_readback"].run(client)
 
         # -------------------------------------------------------------------------
         # next_scan flow
@@ -1239,11 +1488,12 @@ def main():
                 has_field("success", bool),
                 field_equals("success", True),
                 has_field("hits", list),
-                has_field("count", int),
-                lambda r: (r.get("count", -1) >= 0,
-                           "hit count must be >= 0"),
+                has_field("total", int),
+                has_field("returned", int),
+                lambda r: (r.get("total", -1) >= 0 and r.get("returned", -1) >= 0,
+                           "hit total/returned must be >= 0"),
             ],
-            skip_reason=_bp_skip if not _bp_set_ok else None,
+            skip_reason=(_bp_skip or "Breakpoint setup failed") if not _bp_set_ok else None,
         )
         all_tests["u24_get_bp_hits"].run(client)
 
@@ -1254,7 +1504,7 @@ def main():
                 has_field("success", bool),
                 field_equals("success", True),
             ],
-            skip_reason=_bp_skip if not _bp_set_ok else None,
+            skip_reason=(_bp_skip or "Breakpoint setup failed") if not _bp_set_ok else None,
         )
         all_tests["u24_remove_breakpoint"].run(client)
 
@@ -1282,8 +1532,8 @@ def main():
         print("=" * 70)
 
         _dbp_id = "u24_bp_data"
-        _dbp_addr = hex(_scratch_addr) if _scratch_addr else hex(module_base)
-        _dbp_skip = None if _proc_ok else "No process attached"
+        _dbp_addr = hex(_scratch_addr or 0)
+        _dbp_skip = None if _scratch_addr else "Scratch allocation unavailable"
 
         all_tests["u24_set_data_breakpoint"] = TestCase(
             "Unit-24 set_data_breakpoint (write watchpoint)", "set_data_breakpoint",
@@ -1306,10 +1556,11 @@ def main():
                 has_field("success", bool),
                 field_equals("success", True),
                 has_field("hits", list),
-                has_field("count", int),
-                lambda r: (r.get("count", -1) >= 0, "hit count must be >= 0"),
+                has_field("total", int),
+                has_field("returned", int),
+                lambda r: (r.get("total", -1) >= 0 and r.get("returned", -1) >= 0, "hit total/returned must be >= 0"),
             ],
-            skip_reason=_dbp_skip if not _dbp_set_ok else None,
+            skip_reason=(_dbp_skip or "Data breakpoint setup failed") if not _dbp_set_ok else None,
         )
         all_tests["u24_get_data_bp_hits"].run(client)
 
@@ -1320,7 +1571,7 @@ def main():
                 has_field("success", bool),
                 field_equals("success", True),
             ],
-            skip_reason=_dbp_skip if not _dbp_set_ok else None,
+            skip_reason=(_dbp_skip or "Data breakpoint setup failed") if not _dbp_set_ok else None,
         )
         all_tests["u24_remove_data_breakpoint"].run(client)
 
@@ -1585,19 +1836,34 @@ def main():
         )
         all_tests["u24_smoke_enum_registered_symbols"].run(client)
 
-        # Unit 16 — find_window
+        # Unit 16 — find_window + get_window_caption (verifies 0x-prefixed handle roundtrip)
         all_tests["u24_smoke_find_window"] = TestCase(
             "Smoke Unit-16: find_window title='Cheat Engine'", "find_window",
             params={"title": "Cheat Engine"},
             validators=[
                 has_field("success", bool),
                 field_equals("success", True),
-                has_field("handle", int),
-                lambda r: (r.get("handle", 0) != 0,
-                           "Expected non-zero window handle"),
+                field_is_hex_address("handle"),
             ],
         )
         all_tests["u24_smoke_find_window"].run(client)
+
+        _ce_hwnd = (
+            all_tests["u24_smoke_find_window"].response.get("handle")
+            if all_tests["u24_smoke_find_window"].result == TestResult.PASSED
+            else None
+        )
+        all_tests["u24_smoke_window_caption"] = TestCase(
+            "Smoke Unit-16: get_window_caption (0x handle roundtrip)", "get_window_caption",
+            params={"handle": _ce_hwnd or "0x0"},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                has_field("caption", str),
+            ],
+            skip_reason=None if _ce_hwnd else "find_window did not locate Cheat Engine window",
+        )
+        all_tests["u24_smoke_window_caption"].run(client)
 
         # Unit 17 — get_mouse_pos
         all_tests["u24_smoke_get_mouse_pos"] = TestCase(
@@ -1634,16 +1900,142 @@ def main():
         )
         all_tests["u24_smoke_beep"].run(client)
 
-        # Units requiring very specific state — intentionally skipped:
-        #   Unit 10 (inject_dll) — needs a DLL path on disk
-        #   Unit 11 (set_freeze / freeze value) — needs a known writable address + game state
-        #   Unit 13 (start_speedhack) — alters global CE speed, side-effects on test run
-        #   Unit 14 (resolve_pointer_path) — needs a known pointer chain
-        #   Unit 15 (get_ce_settings) — CE-host-only; no process guard needed but untestable without live bridge knowing CE version
-        #   Unit 18 (send_key / type_text) — sends real OS input events
-        #   Unit 19 (take_screenshot) — needs a window handle and writable path
-        #   Unit 21 (read_clipboard / write_clipboard) — side-effects on clipboard
-        #   Unit 22 (show_message_box) — blocks CE GUI thread waiting for user input
+        # v12 Composite Analysis & Cheat Table Authoring smoke tests
+        _table_allowed = _sec_policy.get("allow_table_modify", True)
+        _mem_write_allowed = _sec_policy.get("allow_memory_write", True)
+        _table_skip = None if _table_allowed else "Table modification disabled by security policy (CE_MCP_ALLOW_TABLE_MODIFY=0)"
+        _created_record_ids: List[int] = []
+
+        all_tests["v12_inspect_address"] = TestCase(
+            "Smoke v12: inspect_address (entry point)", "inspect_address",
+            params={"address": hex(entry_point)},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                field_is_hex_address("address"),
+            ],
+            skip_reason=None if (_proc_ok and entry_point) else "No process/entry_point available",
+        )
+        all_tests["v12_inspect_address"].run(client)
+
+        all_tests["v12_diff_instances"] = TestCase(
+            "Smoke v12: diff_instances (self-compare)", "diff_instances",
+            params={
+                "addr_a": hex(entry_point),
+                "addr_b": hex(entry_point),
+                "size": 64,
+                "stride": 4,
+                "max_diffs": 10,
+            },
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                has_field("diffs", list),
+                lambda r: (len(r.get("diffs", [])) == 0,
+                           f"Self-diff should have 0 diffs, got {len(r.get('diffs', []))}"),
+            ],
+            skip_reason=None if (_proc_ok and entry_point) else "No process/entry_point available",
+        )
+        all_tests["v12_diff_instances"].run(client)
+
+        all_tests["v12_create_group_header"] = TestCase(
+            "Smoke v12: create_group_header", "create_group_header",
+            params={"description": "__MCP_TEST_GROUP__Ω"},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                has_field("id", int),
+            ],
+            skip_reason=_table_skip,
+        )
+        all_tests["v12_create_group_header"].run(client)
+        _group_id = (
+            all_tests["v12_create_group_header"].response.get("id")
+            if all_tests["v12_create_group_header"].result == TestResult.PASSED
+            else None
+        )
+        if _group_id is not None:
+            _created_record_ids.append(_group_id)
+
+        all_tests["v12_create_pointer_record"] = TestCase(
+            "Smoke v12: create_pointer_record", "create_pointer_record",
+            params={
+                "description": "__MCP_TEST_PTR__",
+                "base": hex(entry_point),
+                "offsets": [0x0],
+                "type": "dword",
+                **({"parent_id": _group_id} if _group_id is not None else {}),
+            },
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                has_field("id", int),
+            ],
+            skip_reason=_table_skip or (None if entry_point else "No entry_point available"),
+        )
+        all_tests["v12_create_pointer_record"].run(client)
+        if all_tests["v12_create_pointer_record"].result == TestResult.PASSED:
+            _ptr_id = all_tests["v12_create_pointer_record"].response.get("id")
+            if _ptr_id is not None:
+                _created_record_ids.append(_ptr_id)
+
+        all_tests["v12_create_script_record"] = TestCase(
+            "Smoke v12: create_script_record (pure ASM)", "create_script_record",
+            params={
+                "description": "__MCP_TEST_SCRIPT__",
+                "script": "[ENABLE]\n[DISABLE]\n",
+                **({"parent_id": _group_id} if _group_id is not None else {}),
+            },
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+                has_field("id", int),
+            ],
+            skip_reason=_table_skip,
+        )
+        all_tests["v12_create_script_record"].run(client)
+        _script_id = (
+            all_tests["v12_create_script_record"].response.get("id")
+            if all_tests["v12_create_script_record"].result == TestResult.PASSED
+            else None
+        )
+        if _script_id is not None:
+            _created_record_ids.append(_script_id)
+
+        all_tests["v12_set_memory_record_active"] = TestCase(
+            "Smoke v12: set_memory_record_active (deactivate no-op)", "set_memory_record_active",
+            params={"id": _script_id if _script_id is not None else -1, "active": False},
+            validators=[
+                has_field("success", bool),
+                field_equals("success", True),
+            ],
+            skip_reason=(
+                "Memory writes disabled by security policy" if not _mem_write_allowed
+                else (None if _script_id is not None else "create_script_record did not succeed")
+            ),
+        )
+        all_tests["v12_set_memory_record_active"].run(client)
+
+        bounded_checks(client, all_tests, _scratch_addr, entry_point, is_64bit,
+                       pointer_chain_target if pointer_chain_base else None,
+                       baseline["process_id"], dbvm_available)
+        if _created_record_ids:
+            print("\n[CLEANUP] Removing temporary v12 test table records...")
+            for rec_id in reversed(_created_record_ids):
+                try:
+                    result = client.send_command("delete_memory_record", {"id": rec_id})
+                    if not result.get("result", {}).get("success"):
+                        cleanup_errors.append(f"Could not remove record {rec_id}")
+                except Exception as e:
+                    cleanup_errors.append(f"Failed to delete record {rec_id}: {e}")
+
+        # Intrusive / side-effecting units intentionally not exercised in automated smoke runs:
+        #   Unit 9  (inject_dll / execute_code*) — executes arbitrary native/.NET code (gated by allow_injection)
+        #   Unit 10 (debug_break_thread / pause_process) — halts target threads
+        #   Unit 16 (show_message / input_query / show_selection_list) — modal dialogs block CE GUI thread
+        #   Unit 17 (set_mouse_pos / key_down / do_key_press) — sends real OS input events
+        #   Unit 20a (delete_file / write_clipboard) — mutates host filesystem / clipboard
+        #   Unit 20b (run_command / shell_execute) — host OS shell execution (gated by allow_shell)
 
     # >>> END UNIT-24 <<<
 
@@ -1656,15 +2048,31 @@ def main():
                     print(f"  ✓ freed {hex(addr)}")
                 else:
                     msg = cleanup_resp.get("result", {}).get("error", "unknown error")
-                    print(f"  ! failed to free {hex(addr)}: {msg}")
+                    cleanup_errors.append(f"Failed to free {hex(addr)}: {msg}")
             except Exception as e:
-                print(f"  ! failed to free {hex(addr)}: {e}")
+                cleanup_errors.append(f"Failed to free {hex(addr)}: {e}")
+
+    cleanup = all_tests["bounded_cleanup"] = TestCase("Cleanup", "ping")
+    try:
+        final = client.send_command("ping").get("result", {})
+        if final.get("process_id") != client.fixture_pid:
+            cleanup_errors.append("Target changed during testing")
+        for field in ("active_breakpoints", "active_dbvm_watches"):
+            if final.get(field) != 0:
+                cleanup_errors.append(f"Unexpected {field} after cleanup")
+        if client.send_command("get_address_list").get("result", {}).get("total") != 0:
+            cleanup_errors.append("Temporary records remain")
+    except Exception as exc:
+        cleanup_errors.append(str(exc))
+    cleanup.validation_errors = cleanup_errors
+    cleanup.result = TestResult.FAILED if cleanup_errors else TestResult.PASSED
 
     # Update summary categories to include Unit-24 tests.
     _u24_write_keys = [
         "u24_write_integer", "u24_write_integer_readback",
         "u24_write_memory", "u24_write_memory_readback",
         "u24_write_string", "u24_write_string_readback",
+        "u24_write_float", "u24_write_float_readback",
     ]
     _u24_scan_keys = [
         "u24_scan_for_nextscan", "u24_next_scan_unchanged", "u24_next_scan_changed",
@@ -1683,8 +2091,13 @@ def main():
     _u24_smoke_keys = [
         "u24_smoke_get_process_list", "u24_smoke_allocate_memory", "u24_smoke_free_memory",
         "u24_smoke_execute_code_local", "u24_smoke_enum_registered_symbols",
-        "u24_smoke_find_window", "u24_smoke_get_mouse_pos",
+        "u24_smoke_find_window", "u24_smoke_window_caption", "u24_smoke_get_mouse_pos",
         "u24_smoke_get_temp_folder", "u24_smoke_beep",
+    ]
+    _v12_smoke_keys = [
+        "v12_inspect_address", "v12_diff_instances",
+        "v12_create_group_header", "v12_create_pointer_record",
+        "v12_create_script_record", "v12_set_memory_record_active",
     ]
 
     # =========================================================================
@@ -1701,6 +2114,7 @@ def main():
     
     categories = {
         "Basic & Utility": ["ping", "get_process_info", "evaluate_lua_simple", "evaluate_lua_complex", "evaluate_lua_targetIs64Bit"],
+        "Pointer Analysis": ["analyze_pointer_access", "validate_pointer_chains"],
         "Scanning": ["scan_all", "get_scan_results", "aob_scan", "search_string"],
         "Memory Reading": ["read_memory", "read_integer_byte", "read_integer_word", "read_integer_dword", "read_string"],
         "Disassembly": ["disassemble", "get_instruction_info", "find_function_boundaries", "analyze_function"],
@@ -1711,12 +2125,14 @@ def main():
                       "auto_assemble", "get_rtti_classname", "get_address_info", "checksum_memory", "generate_signature"],
         "DBVM": ["get_physical_address", "start_dbvm_watch", "stop_dbvm_watch"],
         # Unit-24 categories
+        "Bounded operations": [key for key in all_tests if key.startswith("bounded_")],
         "U24 Write Ops": _u24_write_keys,
         "U24 next_scan": _u24_scan_keys,
         "U24 Breakpoints": _u24_bp_keys,
         "U24 Pagination": _u24_page_keys,
         "U24 Error Cases": _u24_err_keys,
         "U24 Smoke Tests": _u24_smoke_keys,
+        "v12 Composite & Table": _v12_smoke_keys,
     }
     
     for cat_name, tests in categories.items():
@@ -1746,9 +2162,7 @@ def main():
     print(f"{'='*70}")
     
     if failed == 0:
-        print("\n🎉 ALL TESTS PASSED! MCP Bridge is 100% functional and validated.")
-    elif failed <= 2:
-        print(f"\n✅ MOSTLY PASSED. {failed} test(s) failed - review above.")
+        print("\nAll executed checks passed.")
     else:
         print(f"\n⚠ {failed} test(s) failed. Review errors above.")
     

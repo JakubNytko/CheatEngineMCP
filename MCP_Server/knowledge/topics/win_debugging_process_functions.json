@@ -1,0 +1,88 @@
+{
+  "id": "win-debugging-process-functions",
+  "title": "Windows Debugging: Process Functions & Thread Contexts",
+  "category": "windows-debugging",
+  "summary": "Win32 process debugging architecture: OpenProcess access rights, ReadProcessMemory/WriteProcessMemory, DebugActiveProcess, thread context & DR0-DR7 debug registers, and anti-debug considerations.",
+  "source": {
+    "title": "Process Functions for Debugging — Win32 Debugging",
+    "url": "https://learn.microsoft.com/en-us/windows/win32/debug/process-functions-for-debugging",
+    "publisher": "Microsoft Learn"
+  },
+  "tags": [
+    "win32-debugging",
+    "openprocess",
+    "readprocessmemory",
+    "writeprocessmemory",
+    "debugactiveprocess",
+    "thread-context",
+    "debug-registers",
+    "anti-debug",
+    "outputdebugstring"
+  ],
+  "related_tools": [
+    "open_process",
+    "create_process",
+    "get_process_list",
+    "get_opened_process_id",
+    "get_opened_process_handle",
+    "get_thread_list",
+    "debug_process",
+    "debug_is_debugging",
+    "debug_get_current_debugger_interface",
+    "debug_break_thread",
+    "debug_continue",
+    "debug_detach",
+    "debug_get_context",
+    "debug_set_context",
+    "pause_process",
+    "unpause_process",
+    "output_debug_string"
+  ],
+  "sections": [
+    {
+      "id": "process-handles-and-access-rights",
+      "title": "Process Attachment, Handles, and Access Rights",
+      "content": "Windows debuggers obtain a process handle via OpenProcess with access masks such as PROCESS_VM_READ, PROCESS_VM_WRITE, PROCESS_VM_OPERATION (for VirtualProtectEx/VirtualAllocEx), and PROCESS_QUERY_INFORMATION, or launch a target directly via CreateProcess with DEBUG_PROCESS. Elevating Cheat Engine (SeDebugPrivilege) is required to open elevated or protected processes. Note that Protected Process Light (PPL) or kernel anti-cheat callbacks (ObRegisterCallbacks) can strip handle permissions in user mode.",
+      "key_points": [
+        "Use open_process(pid_or_name) to attach; verify with get_opened_process_id() and get_opened_process_handle().",
+        "create_process(path, args, debug=True, break_on_entry=True) launches a process suspended/broken at entry (requires CE_MCP_ALLOW_SHELL=1).",
+        "If standard user-mode memory reads fail due to handle stripping, kernel mode (DBK) or DBVM is required."
+      ]
+    },
+    {
+      "id": "debug-loop-and-thread-contexts",
+      "title": "Debug Events, Thread Contexts, and Hardware Debug Registers",
+      "content": "Native Windows debugging attaches via DebugActiveProcess and processes debug events via WaitForDebugEvent / ContinueDebugEvent (exceptions, thread/DLL load, OutputDebugString). When a thread breaks, GetThreadContext / SetThreadContext inspect or modify general-purpose registers (RAX–R15, RIP, RSP, EFLAGS), floating-point/XMM registers, and hardware debug registers (DR0–DR3 hold up to 4 breakpoint addresses, DR6 reports which slot fired, DR7 configures enable/type/length).",
+      "key_points": [
+        "Use debug_get_context(extra_regs=True) when a thread is broken to inspect GPRs, XMM0–15, and FP0–7.",
+        "Use pause_process() / unpause_process() to freeze or resume all target threads without attaching a full debugger.",
+        "output_debug_string(msg) emits Win32 OutputDebugString diagnostics visible in DebugView or attached debuggers."
+      ]
+    },
+    {
+      "id": "anti-debug-and-mitigations",
+      "title": "Common Windows Anti-Debug Checks and CE Mitigations",
+      "content": "Programs may detect native debuggers via IsDebuggerPresent() (PEB.BeingDebugged), CheckRemoteDebuggerPresent(), NtQueryInformationProcess (ProcessDebugPort / ProcessDebugFlags), timing checks (RDTSC), or inspecting DR0–DR3 via GetThreadContext / exception handlers. Cheat Engine mitigates these via VEH debugging (interface=2, avoids OS debug port), Kernel DBK debugging (interface=3), and Ring -1 DBVM hypervisor watches (start_dbvm_watch), which leave DR0–DR3 and PEB untouched.",
+      "key_points": [
+        "When a target crashes or exits upon attaching the Windows native debugger (interface=1), switch to VEH (interface=2) or DBVM (start_dbvm_watch).",
+        "Always call debug_detach() when finished debugging to avoid terminating the target on older configurations."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Attaching and Inspecting a Target Process",
+      "steps": [
+        "Find the target PID via get_process_list() or get_processid_from_name(name).",
+        "Attach with open_process(pid_or_name) and inspect architecture/modules with get_process_info().",
+        "If debugging is needed, check debug_is_debugging(); start with debug_process(interface=2) for VEH or use start_dbvm_watch() for stealth.",
+        "Always detach cleanly with debug_detach() or remove breakpoints with clear_all_breakpoints() when done."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Attaching the native Windows debugger (interface=1) sets PEB.BeingDebugged and can trigger anti-debug exits.",
+    "Modifying RIP/RSP via debug_set_context() without preserving 16-byte stack alignment on x64 causes crashes in SSE/Win32 calls.",
+    "Leaving a process paused via pause_process() without calling unpause_process() leaves the target frozen."
+  ]
+}

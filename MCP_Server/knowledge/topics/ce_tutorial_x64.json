@@ -1,0 +1,87 @@
+{
+  "id": "ce-tutorial-x64",
+  "title": "Cheat Engine Tutorial Guide (x64)",
+  "category": "cheat-engine",
+  "summary": "Core x64 reverse-engineering methodology from the Cheat Engine x64 Tutorial: exact/unknown value scanning, floats, finding writing instructions, code injection, multi-level pointers, and shared-code discrimination.",
+  "source": {
+    "title": "Tutorials: Cheat Engine Tutorial Guide x64",
+    "url": "https://wiki.cheatengine.org/index.php?title=Tutorials:Cheat_Engine_Tutorial_Guide_x64",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "tutorial",
+    "x64",
+    "methodology",
+    "exact-value",
+    "unknown-initial-value",
+    "float",
+    "code-injection",
+    "shared-code",
+    "pointers",
+    "nop"
+  ],
+  "related_tools": [
+    "open_process",
+    "get_process_info",
+    "scan_all",
+    "next_scan",
+    "get_scan_results",
+    "set_data_breakpoint",
+    "start_dbvm_watch",
+    "disassemble",
+    "write_memory",
+    "auto_assemble",
+    "read_pointer_chain",
+    "analyze_pointer_access",
+    "dissect_structure"
+  ],
+  "sections": [
+    {
+      "id": "progressive-re-steps",
+      "title": "Progressive x64 Reverse-Engineering Steps",
+      "content": "The Cheat Engine x64 tutorial teaches a repeatable progression for locating and controlling dynamic game/application state: (1) Exact 4-byte integer scans for visible counters, (2) Unknown initial value + decreased/increased scans for bars without numeric displays, (3) Float/Double scans with range or rounded comparisons for health/ammo/coordinates, (4) Code finding via write watchpoints to locate the instruction modifying a dynamic address, (5) Code injection to replace or augment behavior instead of freezing a dynamic address, (6) Single- and multi-level pointer resolution back to static module bases, and (7) Shared-code filtering when one instruction updates both player and enemy objects.",
+      "key_points": [
+        "Always check architecture first with get_process_info() — x64 uses 8-byte pointers (QWORD) and RIP-relative addressing.",
+        "Dynamic heap addresses change across restarts; either resolve a static pointer chain or patch/hook the code that accesses the value.",
+        "When a UI shows a rounded integer (e.g. '100'), the underlying float may be 99.7 or 100.4 — use scan_option='between' instead of exact float equality."
+      ]
+    },
+    {
+      "id": "code-finding-and-patching",
+      "title": "Code Finding, NOPing, and Code Injection",
+      "content": "Once a dynamic value address is found, attach a hardware write watchpoint (set_data_breakpoint with access_type='w') or invisible DBVM watch (start_dbvm_watch) and trigger a change. Inspect the captured RIP and disassemble surrounding instructions. Simple disabling can NOP out the writing instruction (0x90 bytes matching exact instruction length from get_instruction_info), whereas modifying behavior uses an Auto Assembler code cave (alloc + jump + original code + jump back).",
+      "key_points": [
+        "In x64, instructions like 'sub [rbx+000007F8], eax' reveal both the struct base register (RBX) and field offset (+0x7F8).",
+        "Always verify exact instruction byte length before NOPing so subsequent instructions remain aligned.",
+        "Prefer Auto Assembler scripts with [ENABLE] and [DISABLE] sections so original bytes can be cleanly restored."
+      ]
+    },
+    {
+      "id": "shared-code-discrimination",
+      "title": "Handling Shared Code (Player vs. Enemies)",
+      "content": "In real programs, one damage or movement function often runs for multiple entities (player, allies, enemies). Comparing the base pointer register (e.g. RBX or RCX) across hits reveals distinct object instances. Use dissect_structure() on both instances to find a distinguishing field (such as team ID, isPlayer flag, name pointer, or vtable/RTTI class) and branch on it inside a code-injection script.",
+      "key_points": [
+        "Use get_rtti_classname() on the base object address to identify polymorphic C++ subclasses.",
+        "Compare two object dumps with dissect_structure() or compare_memory() to spot team/faction/type fields.",
+        "In injected x64 code, preserve flags and volatile registers (or use cmp/jne on a safe offset) before jumping to originalcode."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Standard Value-to-Hook Workflow (x64)",
+      "steps": [
+        "Attach with open_process() and confirm x64 layout via get_process_info().",
+        "Locate the target value using scan_all() + next_scan() + get_scan_results().",
+        "Attach set_data_breakpoint(addr, access_type='w') or start_dbvm_watch(addr, mode='w') and trigger a state change.",
+        "Read hits via get_breakpoint_hits() or poll_dbvm_watch(), then call disassemble() around RIP.",
+        "Either resolve a stable pointer via analyze_pointer_access() or create an update-resilient hook with generate_signature() + auto_assemble()."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Writing directly to a dynamic heap address only lasts until the object is reallocated or the process restarts.",
+    "NOPing a shared instruction without a player/entity check affects enemies or NPCs as well.",
+    "Forgetting to remove hardware breakpoints after tracing can leave DR0-DR3 slots occupied (maximum 4 hardware breakpoints)."
+  ]
+}

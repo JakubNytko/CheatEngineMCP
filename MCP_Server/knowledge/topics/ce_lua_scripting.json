@@ -1,0 +1,78 @@
+{
+  "id": "ce-lua-scripting",
+  "title": "Cheat Engine: Lua Scripting Engine",
+  "category": "cheat-engine",
+  "summary": "Cheat Engine's embedded Lua 5.3 environment: main-thread execution rules, core CE Lua APIs, 200-local chunk limits, security restrictions, and how the MCP bridge interfaces with CE Lua.",
+  "source": {
+    "title": "Cheat Engine Wiki: Lua",
+    "url": "https://wiki.cheatengine.org/index.php?title=Lua",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "lua",
+    "scripting",
+    "ce-api",
+    "main-thread",
+    "synchronize",
+    "security",
+    "evaluate_lua"
+  ],
+  "related_tools": [
+    "evaluate_lua",
+    "create_thread",
+    "queue_to_main_thread",
+    "get_global_variable",
+    "set_global_variable",
+    "check_synchronize",
+    "in_main_thread",
+    "ping",
+    "export_table_xml"
+  ],
+  "sections": [
+    {
+      "id": "ce-lua-runtime",
+      "title": "CE Lua 5.3 Runtime and Threading Rules",
+      "content": "Cheat Engine embeds Lua 5.3 with bindings to CE's memory, debugger, GUI (LCL), symbol handler, and kernel/DBVM subsystems. Almost all GUI and many CE API functions are NOT thread-safe and must execute on CE's main thread. Inside background threads created with createThread(), use thread.synchronize(fn) or queue(fn) to marshal work onto the main thread. All MCP cmd_* handlers already run on the main thread.",
+      "key_points": [
+        "Lua 5.3 enforces a hard limit of 200 local variables per chunk/function; large scripts (like ce_mcp_bridge.lua) use global or table-scoped functions to stay safely below the limit.",
+        "Lua 5.3's tonumber('0x1234', 16) returns nil when a '0x' prefix is present — strip '0x' or use getAddressSafe() / tonumber('0x1234') without base.",
+        "Use getAddressSafe(expr) instead of getAddress(expr) when resolving user-supplied symbols so invalid symbols return nil instead of throwing.",
+        "Use export_table_xml for a sensitive in-memory UTF-8 snapshot of up to 1 MiB. It needs no Lua execution or filesystem write permission."
+      ]
+    },
+    {
+      "id": "core-ce-lua-apis",
+      "title": "Key Cheat Engine Lua APIs",
+      "content": "Commonly used CE Lua primitives include: Memory I/O (readBytes, writeBytes, readInteger, readQword, readPointer, readFloat, readDouble, readString, writeInteger, writeString); Process/Module/Symbol (getOpenedProcessID, openProcess, enumModules, targetIs64Bit, getAddressSafe, getNameFromAddress, registerSymbol); Scanning (AOBScan, AOBScanModule, createMemScan, createFoundList); Debugging (debugProcess, debug_setBreakpoint, debug_removeBreakpoint); Assembly (autoAssemble, autoAssembleCheck, disassemble, getInstructionSize); Structures (createStructure, struct:autoGuess).",
+      "key_points": [
+        "Always call .destroy() on temporary CE native objects (TStringList, TMemScan, TFoundList, TStructure) to prevent memory leaks inside Cheat Engine.",
+        "Use readPointer() and targetIs64Bit() to write architecture-agnostic code that works on both x86 and x64 targets.",
+        "The offline CE 7.7 Lua API reference is stored at docs/reference/CE_LUA_Documentation.md."
+      ]
+    },
+    {
+      "id": "mcp-lua-security-policy",
+      "title": "MCP Bridge Lua Execution Security Policy",
+      "content": "Arbitrary Lua execution tools (evaluate_lua, create_thread, queue_to_main_thread) are disabled by default under CE_MCP_PROFILE=analyze and readonly. To enable them, set CE_MCP_ALLOW_LUA_EXEC=1 (or CE_MCP_PROFILE=full) in both the MCP server and Cheat Engine environments. When allow_lua_exec=true and allow_shell=false, ce_mcp_bridge.lua runs evaluate_lua inside a restricted Lua environment that blocks os.execute, io.popen, file I/O, shellExecute, createProcess, and direct cmd_* access.",
+      "key_points": [
+        "Prefer dedicated typed MCP tools (read_memory, scan_all, disassemble, etc.) over evaluate_lua whenever a dedicated tool exists.",
+        "Check active Lua security flags at runtime by calling ping() and inspecting ping().security_policy."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Safely Reloading the CE MCP Bridge in Cheat Engine",
+      "steps": [
+        "Execute dofile([[C:\\path\\to\\MCP_Server\\ce_mcp_bridge.lua]]) in Cheat Engine's Lua Engine.",
+        "The top of ce_mcp_bridge.lua invokes _G.__CE_MCP_BRIDGE_STOP() to clean up prior PipeWorker threads, hardware breakpoints, DBVM watches, scans, and MDL handles before starting fresh.",
+        "Verify with ping() that the bridge responds with version 12.0.0 and expected security_policy flags."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Pasting the entire ce_mcp_bridge.lua source into a Cheat Table script can hit Lua's 200-local limit or GUI editor limits — always load via File -> Execute Script or dofile(...).",
+    "Calling CE GUI or memory APIs from a raw worker thread without synchronize() can crash Cheat Engine.",
+    "Blocking inside evaluate_lua (e.g. long sleep() or modal dialog) stalls CE's main thread and causes MCP tool timeouts (CE_MCP_TIMEOUT)."
+  ]
+}

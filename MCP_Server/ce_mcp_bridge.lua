@@ -2,12 +2,30 @@
 -- CHEATENGINE MCP BRIDGE v12.0.0
 -- ============================================================================
 
+-- CRITICAL: Stop any previously loaded bridge instance BEFORE allocating a new
+-- local serverState or redefining StopMCPBridge. Without this, reloading the
+-- script via dofile() leaves the prior PipeWorker thread, named pipe, hardware
+-- breakpoints, DBVM watches, scans, and kernel MDLs orphaned.
+do
+    local stop = _G.__CE_MCP_BRIDGE_STOP or StopMCPBridge
+    if type(stop) == "function" then
+        local ok, ready = pcall(stop)
+        if not ok or ready == false then
+            error("Previous bridge cleanup incomplete. Retry after drain or restart CE.")
+        end
+    end
+end
+
 local PIPE_NAME = "CE_MCP_Bridge_v99"
 local VERSION = "12.0.0"
 
 -- Global State
+local ops = {}
 local serverState = {
+    jobs = {},
+    failedScans = {},
     running = false,
+    generation = 0,
     timer = nil,
     pipe = nil,
     connected = false,
@@ -16,16 +34,167 @@ local serverState = {
     scan_is_unknown_first = false,   -- last scan_all was an "unknown initial value" first scan
     breakpoints = {},
     breakpoint_hits = {},
+    breakpoint_dropped = {},
     hw_bp_slots = {},      -- Hardware breakpoint slots (max 4)
-    active_watches = {}    -- DBVM watch IDs for hypervisor-level tracing
+    active_watches = {},   -- DBVM watch IDs for hypervisor-level tracing
+    mapped_memory_mdl = {}, -- Kernel MDL handles from map_memory (cleaned on stop/reload)
+    lua_threads = {},      -- Lua threads spawned via cmd_create_thread (cleaned on stop/reload)
 }
+
+-- Security policy (can be overridden before loading via global CE_MCP_SECURITY table or env vars)
+-- Profiles (CE_MCP_PROFILE):
+--   readonly : inspection/scanning/disassembly/debugging only (no writes, injection, Lua, FS write, or shell)
+--   analyze  : [DEFAULT] readonly + target memory writes, table/struct editing, non-Lua AutoAssembler;
+--              host-escaping operations (shell, create_process, Lua exec, code injection, FS write) are opt-in
+--   full     : enables all capabilities (use only with fully trusted clients/prompts)
+local function _envBool(name, defaultVal)
+    local v = os and os.getenv and os.getenv(name)
+    if v == nil or v == "" then return defaultVal end
+    v = tostring(v):lower()
+    if v == "1" or v == "true" or v == "yes" then return true end
+    if v == "0" or v == "false" or v == "no" then return false end
+    return defaultVal
+end
+
+local function _secFlag(overrideVal, envName, defaultVal)
+    if overrideVal ~= nil then
+        return overrideVal == true
+    end
+    return _envBool(envName, defaultVal)
+end
+
+local _secOverride = type(CE_MCP_SECURITY) == "table" and CE_MCP_SECURITY or {}
+local _rawProfile = _secOverride.profile
+if _rawProfile == nil and os and os.getenv then
+    _rawProfile = os.getenv("CE_MCP_PROFILE")
+end
+local _profile = tostring(_rawProfile or "analyze"):lower()
+if _profile ~= "readonly" and _profile ~= "analyze" and _profile ~= "full" then
+    _profile = "analyze"
+end
+
+local _profileDefaults = {
+    readonly = { allow_memory_write = false, allow_shell = false, allow_lua_exec = false, allow_injection = false, allow_fs_write = false, allow_table_modify = false, allow_gui_input = false, allow_kernel = false },
+    analyze  = { allow_memory_write = true,  allow_shell = false, allow_lua_exec = false, allow_injection = false, allow_fs_write = false, allow_table_modify = true,  allow_gui_input = false, allow_kernel = false },
+    full     = { allow_memory_write = true,  allow_shell = true,  allow_lua_exec = true,  allow_injection = true,  allow_fs_write = true,  allow_table_modify = true,  allow_gui_input = true,  allow_kernel = true  },
+}
+local _pd = _profileDefaults[_profile]
+
+local BRIDGE_SECURITY = {
+    profile            = _profile,
+    allow_memory_write = _secFlag(_secOverride.allow_memory_write, "CE_MCP_ALLOW_MEMORY_WRITE", _pd.allow_memory_write),
+    allow_shell        = _secFlag(_secOverride.allow_shell,        "CE_MCP_ALLOW_SHELL",        _pd.allow_shell),
+    allow_lua_exec     = _secFlag(_secOverride.allow_lua_exec,     "CE_MCP_ALLOW_LUA_EXEC",     _pd.allow_lua_exec),
+    allow_injection    = _secFlag(_secOverride.allow_injection,    "CE_MCP_ALLOW_INJECTION",    _pd.allow_injection),
+    allow_fs_write     = _secFlag(_secOverride.allow_fs_write,     "CE_MCP_ALLOW_FS_WRITE",     _pd.allow_fs_write),
+    allow_table_modify = _secFlag(_secOverride.allow_table_modify, "CE_MCP_ALLOW_TABLE_MODIFY", _pd.allow_table_modify),
+    allow_gui_input    = _secFlag(_secOverride.allow_gui_input,    "CE_MCP_ALLOW_GUI_INPUT",    _pd.allow_gui_input),
+    allow_kernel       = _secFlag(_secOverride.allow_kernel,       "CE_MCP_ALLOW_KERNEL",       _pd.allow_kernel),
+}
+
+local function _checkSecurity(flagName, envName, featureName)
+    if not BRIDGE_SECURITY[flagName] then
+        return {
+            success = false,
+            error = featureName .. " disabled in CE Lua bridge (profile=" .. BRIDGE_SECURITY.profile
+                .. "). Set " .. envName .. "=1 (or CE_MCP_PROFILE=full) in Cheat Engine's environment, "
+                .. "or set CE_MCP_SECURITY = { " .. flagName .. " = true } before loading ce_mcp_bridge.lua.",
+            error_code = "PERMISSION_DENIED"
+        }
+    end
+    return nil
+end
+
+local function _checkEmbeddedLuaSecurity(script)
+    local lowerScript = tostring(script or ""):lower()
+    if not BRIDGE_SECURITY.allow_lua_exec and (lowerScript:find("{%s*%$lua") or lowerScript:find("luacall%s*%(")) then
+        return _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "AutoAssembler {$lua}/LuaCall execution")
+    end
+    if not BRIDGE_SECURITY.allow_injection and (
+        lowerScript:find("{%s*%$ccode")
+        or lowerScript:find("{%s*%$c%f[^%w_]")
+        or lowerScript:find("loadlibrary%s*%(")
+        or lowerScript:find("createthread%s*%(")
+        or lowerScript:find("createthreadandwait%s*%(")
+        or lowerScript:find("loadbinary%s*%(")
+    ) then
+        return _checkSecurity("allow_injection", "CE_MCP_ALLOW_INJECTION", "AutoAssembler {$c}/{$ccode}/LoadLibrary/CreateThread/LoadBinary execution")
+    end
+    return nil
+end
+
+local toHex
+
+local function makeRestrictedLuaEnv()
+    -- Strict allowlist sandbox when allow_lua_exec=true and allow_shell=false.
+    -- No _G __index fallback, local-only writes (no _G __newindex), no io,
+    -- no AutoAssembler/compiler/injection/VCL stream/UI escapes.
+    -- Shallow-copy stdlib tables so sandboxed code cannot mutate CE's globals.
+    local function shallowCopy(src)
+        if type(src) ~= "table" then return nil end
+        local dst = {}
+        for k, v in pairs(src) do dst[k] = v end
+        return dst
+    end
+    local safeOs = {}
+    if type(os) == "table" then
+        safeOs.clock    = os.clock
+        safeOs.date     = os.date
+        safeOs.difftime = os.difftime
+        safeOs.time     = os.time
+    end
+    local env = {
+        -- Safe Lua standard library (shallow-copied to prevent global stdlib mutation)
+        assert   = assert,
+        error    = error,
+        ipairs   = ipairs,
+        next     = next,
+        pairs    = pairs,
+        pcall    = pcall,
+        select   = select,
+        tonumber = tonumber,
+        tostring = tostring,
+        type     = type,
+        xpcall   = xpcall,
+        math     = shallowCopy(math),
+        string   = shallowCopy(string),
+        table    = shallowCopy(table),
+        utf8     = shallowCopy(utf8),
+        bit32    = shallowCopy(bit32),
+        os       = safeOs,
+        -- Safe read-only CE helpers
+        readBytes          = readBytes,
+        readInteger        = readInteger,
+        readQword          = readQword,
+        readFloat          = readFloat,
+        readDouble         = readDouble,
+        readString         = readString,
+        readPointer        = readPointer,
+        getAddress         = getAddress,
+        getAddressSafe     = getAddressSafe,
+        getNameFromAddress = getNameFromAddress,
+        targetIs64Bit      = targetIs64Bit,
+        getOpenedProcessID = getOpenedProcessID,
+        toHex              = toHex,
+    }
+    env._G = env
+    return env
+end
 
 -- ============================================================================
 -- UTILITY FUNCTIONS
 -- ============================================================================
 
-local function toHex(num)
-    if not num then return "nil" end
+toHex = function(num)
+    if type(num) ~= "number" then return "nil" end
+    if num ~= num or num == math.huge or num == -math.huge then return "nil" end
+    if math.type and math.type(num) ~= "integer" then
+        if math.floor(num) == num and num >= -9007199254740992 and num <= 9007199254740992 then
+            num = math.floor(num)
+        else
+            return "nil"
+        end
+    end
     if num >= 0 and num <= 0xFFFFFFFF then
         return string.format("0x%08X", num)
     else
@@ -34,8 +203,30 @@ local function toHex(num)
 end
 
 local function toHexLow32(num)
-    if not num then return nil end
-    return num & 0xFFFFFFFF
+    if type(num) ~= "number" then return nil end
+    return toHex(num & 0xFFFFFFFF)
+end
+
+local function _checkWriteResult(ok, res, addr)
+    if not ok then
+        return { success = false, error = "Write failed: " .. tostring(res), address = toHex(addr), error_code = "INTERNAL_ERROR" }
+    end
+    if res == false then
+        return { success = false, error = "Write failed (memory may be read-only or unmapped)", address = toHex(addr), error_code = "CE_API_ERROR" }
+    end
+    return nil
+end
+
+-- Parse a hex string ("0x1234" or "1A2B"), decimal string ("16"), or number into a Lua number.
+-- Necessary because Lua 5.3's tonumber("0x1234", 16) returns nil when a 0x prefix is present.
+local function parseHexOrInt(val)
+    if type(val) == "number" then return val end
+    if type(val) ~= "string" then return nil end
+    local hex = val:match("^%s*0[xX](%x+)%s*$")
+    if hex then return tonumber(hex, 16) end
+    local bareHex = val:match("^%s*(%x+)%s*$")
+    if bareHex and bareHex:find("[a-fA-F]") then return tonumber(bareHex, 16) end
+    return tonumber(val)
 end
 
 local function log(msg)
@@ -99,7 +290,7 @@ local function captureRegisters()
     end
 end
 
--- Universal stack capture - reads stack with correct pointer size
+-- Universal stack capture - reads stack with correct pointer size (1-based JSON array)
 local function captureStack(depth)
     local arch = getArchInfo()
     local stack = {}
@@ -113,7 +304,7 @@ local function captureStack(depth)
         else
             val = readInteger(stackPtr + i * arch.ptrSize)
         end
-        if val then stack[i] = toHex(val) end
+        if val then stack[#stack + 1] = toHex(val) end
     end
     return stack
 end
@@ -218,37 +409,58 @@ local function parseAddress(input)
 end
 
 local function requireProcess()
-    -- Returns nil if a process is attached; returns an error table otherwise.
+    -- Returns (true, nil) if a process is attached; (false, errorTable) otherwise.
     if (getOpenedProcessID() or 0) == 0 then
-        return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
+        return false, { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
-    return nil
+    return true, nil
 end
 
-local function findModulesViaMZScan(maxCount)
-    -- Shared MZ-header AOB scan used by cmd_get_process_info and cmd_enum_modules.
-    -- Returns an array of { name, address, size, source } tables.
-    maxCount = maxCount or 50
-    local moduleList = {}
-    local mzScan = AOBScan("4D 5A 90 00 03 00 00 00")
-    if mzScan and mzScan.Count > 0 then
-        for i = 0, math.min(mzScan.Count - 1, maxCount) do
-            local addr = tonumber(mzScan.getString(i), 16)
-            if addr then
-                local peOffset = readInteger(addr + 0x3C)
-                local moduleSize = 0
-                local realName = nil
+local function sanitizeFilename(f, requireAbsolute)
+    if type(f) ~= "string" or f == "" then return nil, "Invalid filename" end
+    -- Reject traversal path segments (".." as a standalone component) while allowing
+    -- benign filenames like "dump..v2.bin"
+    if f == ".." or f:match("^%.%.[/\\]") or f:match("[/\\]%.%.[/\\]") or f:match("[/\\]%.%.$") then
+        return nil, "Path traversal not allowed"
+    end
+    if requireAbsolute then
+        -- Accept Windows drive-letter paths (C:\... or C:/...)
+        if not f:match("^[A-Za-z]:[/\\]") then
+            return nil, "Filename must be an absolute path (e.g. C:\\path\\file)"
+        end
+    end
+    return f, nil
+end
 
-                if peOffset and peOffset > 0 and peOffset < 0x1000 then
-                    -- Get Size of Image
+local function aobScanPEModules(maxCount)
+    -- Shared MZ-header AOB fallback scan used by cmd_get_process_info and cmd_enum_modules.
+    -- Handles both PE32 (0x10B -> export dir at +0x78) and PE32+ (0x20B -> export dir at +0x88).
+    maxCount = maxCount or 50
+    local found = {}
+    local mzScan = AOBScan("4D 5A 90 00 03 00 00 00")
+    if not mzScan then return found end
+
+    local count = mzScan.Count or 0
+    for i = 0, math.min(count - 1, maxCount - 1) do
+        local addr = tonumber(mzScan.getString(i), 16)
+        if addr then
+            local peOffset = readInteger(addr + 0x3C)
+            local moduleSize = 0
+            local realName = nil
+            local is64 = false
+
+            if peOffset and peOffset > 0 and peOffset < 0x1000 then
+                local peSig = readInteger(addr + peOffset)
+                if peSig == 0x00004550 then  -- "PE\0\0"
+                    local magic = readSmallInteger(addr + peOffset + 0x18)
+                    is64 = (magic == 0x020B)
                     local sizeOfImage = readInteger(addr + peOffset + 0x50)
                     if sizeOfImage then moduleSize = sizeOfImage end
 
-                    -- TRY TO READ INTERNAL NAME FROM EXPORT DIRECTORY
-                    -- PE Header + 0x78 is the Data Directory for Exports (32-bit)
-                    local exportRVA = readInteger(addr + peOffset + 0x78)
+                    -- PE32 Optional Header Export Directory RVA is at +0x78; PE32+ is at +0x88
+                    local exportDirOffset = is64 and 0x88 or 0x78
+                    local exportRVA = readInteger(addr + peOffset + exportDirOffset)
                     if exportRVA and exportRVA > 0 and exportRVA < 0x10000000 then
-                        -- Export Directory + 0x0C is the Name RVA
                         local nameRVA = readInteger(addr + exportRVA + 0x0C)
                         if nameRVA and nameRVA > 0 and nameRVA < 0x10000000 then
                             local name = readString(addr + nameRVA, 64)
@@ -258,67 +470,82 @@ local function findModulesViaMZScan(maxCount)
                         end
                     end
                 end
-
-                -- Determine module name
-                local modName
-                if realName then
-                    modName = realName
-                elseif i == 0 then
-                    -- First module is likely main exe - use process name or L2.exe
-                    modName = (process ~= "" and process) or "L2.exe"
-                else
-                    modName = "Module_" .. string.format("%X", addr)
-                end
-
-                table.insert(moduleList, {
-                    name = modName,
-                    address = toHex(addr),
-                    size = moduleSize,
-                    source = realName and "export_directory" or "aob_fallback"
-                })
             end
+
+            local modName
+            if realName then
+                modName = realName
+            elseif i == 0 and process and process ~= "" then
+                modName = process
+            else
+                modName = "Module_" .. string.format("%X", addr)
+            end
+
+            table.insert(found, {
+                name = modName,
+                address = toHex(addr),
+                size = moduleSize,
+                is_64bit = is64,
+                path = "",
+                source = realName and "export_directory" or "aob_fallback",
+                real_name = realName
+            })
         end
-        mzScan.destroy()
     end
-    return moduleList
+
+    pcall(function() mzScan.destroy() end)
+    return found
+end
+
+local function readMemoryWindow(startAddr, length)
+    -- Bulk-read a byte window with page-aligned fallback if the leading pages are unmapped.
+    local buf = readBytes(startAddr, length, true)
+    if buf then return buf, startAddr end
+    local pageSize = 0x1000
+    local aligned = startAddr - (startAddr % pageSize) + pageSize
+    while aligned < startAddr + length do
+        local rem = (startAddr + length) - aligned
+        buf = readBytes(aligned, rem, true)
+        if buf then return buf, aligned end
+        aligned = aligned + pageSize
+    end
+    return nil, startAddr
 end
 
 local function findFunctionPrologue(addr, maxSearch)
     -- Searches backward from addr for a function prologue (x86: "55 8B EC" / x64: "55 48 89 E5" / "48 83 EC xx").
-    -- Returns (prologueAddress, prologueType) or (nil, nil).
+    -- Bulk-reads the search window once instead of issuing per-byte syscalls.
     maxSearch = maxSearch or 4096
     local is64 = targetIs64Bit()
-    local funcStart = nil
-    local prologueType = nil
-    for offset = 0, maxSearch do
-        local checkAddr = addr - offset
-        local b1 = readBytes(checkAddr, 1, false)
-        local b2 = readBytes(checkAddr + 1, 1, false)
-        local b3 = readBytes(checkAddr + 2, 1, false)
-        local b4 = readBytes(checkAddr + 3, 1, false)
+    local windowStart = math.max(0, addr - maxSearch)
+    local windowLen = (addr - windowStart) + 4
+    local buf, actualStart = readMemoryWindow(windowStart, windowLen)
+    if not buf or #buf < 3 then return nil, nil end
+
+    local maxOffset = addr - actualStart
+    for offset = 0, maxOffset do
+        local idx = (addr - actualStart - offset) + 1
+        local b1 = buf[idx]
+        local b2 = buf[idx + 1]
+        local b3 = buf[idx + 2]
+        local b4 = buf[idx + 3]
 
         -- 32-bit prologue: push ebp; mov ebp, esp (55 8B EC)
         if b1 == 0x55 and b2 == 0x8B and b3 == 0xEC then
-            funcStart = checkAddr
-            prologueType = "x86_standard"
-            break
+            return addr - offset, "x86_standard"
         end
 
         -- 64-bit prologue: push rbp; mov rbp, rsp (55 48 89 E5)
         if is64 and b1 == 0x55 and b2 == 0x48 and b3 == 0x89 and b4 == 0xE5 then
-            funcStart = checkAddr
-            prologueType = "x64_standard"
-            break
+            return addr - offset, "x64_standard"
         end
 
         -- 64-bit alternative: sub rsp, imm8 (48 83 EC xx) - common in leaf functions
         if is64 and b1 == 0x48 and b2 == 0x83 and b3 == 0xEC then
-            funcStart = checkAddr
-            prologueType = "x64_leaf"
-            break
+            return addr - offset, "x64_leaf"
         end
     end
-    return funcStart, prologueType
+    return nil, nil
 end
 
 -- >>> END UNIT-05 <<<
@@ -332,37 +559,16 @@ local function cleanupZombieState()
     log("Cleaning up zombie resources...")
     local cleaned = { breakpoints = 0, dbvm_watches = 0, scans = 0 }
     
-    -- 1. Remove all Hardware Breakpoints managed by us
-    if serverState.breakpoints then
-        for id, bp in pairs(serverState.breakpoints) do
-            if bp.address then
-                local ok = pcall(function() debug_removeBreakpoint(bp.address) end)
-                if ok then cleaned.breakpoints = cleaned.breakpoints + 1 end
-            end
-        end
+    for job in pairs(serverState.jobs) do
+        ops.finish(job, ops.failure("BRIDGE_UNAVAILABLE", "Bridge stopped"))
     end
-    
-    -- 2. Stop all DBVM Watches
-    if serverState.active_watches then
-        for key, watch in pairs(serverState.active_watches) do
-            if watch.id then
-                local ok = pcall(function() dbvm_watch_disable(watch.id) end)
-                if ok then cleaned.dbvm_watches = cleaned.dbvm_watches + 1 end
-            end
-        end
-    end
-
-    -- 3. Cleanup Scan memory objects
-    if serverState.scan_memscan then
-        pcall(function() serverState.scan_memscan.destroy() end)
-        serverState.scan_memscan = nil
-        cleaned.scans = cleaned.scans + 1
-    end
-    if serverState.scan_foundlist then
-        pcall(function() serverState.scan_foundlist.destroy() end)
-        serverState.scan_foundlist = nil
-    end
-    serverState.scan_is_unknown_first = false
+    local bpCount, watchCount = ops.count(serverState.breakpoints), ops.count(serverState.active_watches)
+    ops.releaseAll()
+    cleaned.breakpoints = bpCount - ops.count(serverState.breakpoints)
+    cleaned.dbvm_watches = watchCount - ops.count(serverState.active_watches)
+    if serverState.scan_memscan then cleaned.scans = 1 end
+    ops.discardDefault()
+    serverState.latest,serverState.scanProbe,serverState.probeOwner = nil,nil,nil
 
     -- 4. Cleanup persistent scans (Unit 15)
     if serverState.persistent_scans then
@@ -375,22 +581,39 @@ local function cleanupZombieState()
         end
     end
 
-    -- Reset all tracking tables
-    serverState.breakpoints = {}
-    serverState.breakpoint_hits = {}
-    serverState.hw_bp_slots = {}
-    serverState.active_watches = {}
-
-    -- 4. Release any mapped memory MDL handles (Unit-21)
-    if mappedMemoryMDL then
-        for key, mdl in pairs(mappedMemoryMDL) do
-            pcall(function() unmapMemory(getAddressSafe(key) or 0, mdl) end)
+    -- 5. Release any mapped memory MDL handles (Unit-21)
+    if serverState.mapped_memory_mdl then
+        for key, entry in pairs(serverState.mapped_memory_mdl) do
+            local unmapAddr = type(entry) == "table" and entry.address or getAddressSafe(key) or 0
+            local mdl = type(entry) == "table" and entry.mdl or entry
+            pcall(function() unmapMemory(unmapAddr, mdl) end)
         end
-        -- mappedMemoryMDL is module-level, reassign to clear it
-        for k in pairs(mappedMemoryMDL) do mappedMemoryMDL[k] = nil end
+        serverState.mapped_memory_mdl = {}
+    end
+
+    -- 6. Destroy/unregister any tracked CE structures (Unit-19)
+    if serverState.structures then
+        for _, structure in pairs(serverState.structures) do
+            if structure then
+                pcall(function() structure.removeFromGlobalStructureList() end)
+                pcall(function() structure.destroy() end)
+            end
+        end
+    end
+
+    -- 7. Terminate any Lua threads spawned via cmd_create_thread (Unit-22)
+    if serverState.lua_threads then
+        for _, t in ipairs(serverState.lua_threads) do
+            if t then
+                pcall(function() t.terminate() end)
+            end
+        end
+        serverState.lua_threads = {}
     end
 
     serverState.persistent_scans = {}
+    serverState.structures = {}
+    serverState.structure_next_id = 1
     
     if cleaned.breakpoints > 0 or cleaned.dbvm_watches > 0 or cleaned.scans > 0 then
         log(string.format("Cleaned: %d breakpoints, %d DBVM watches, %d scans",
@@ -416,28 +639,135 @@ local escape_char_map_inv = { [ "/" ] = "/" }
 for k, v in pairs(escape_char_map) do escape_char_map_inv[v] = k end
 local function escape_char(c) return "\\" .. (escape_char_map[c] or string.format("u%04x", c:byte())) end
 local function encode_nil(val) return "null" end
+local EMPTY_OBJECT_MT = { __jsontype = "object" }
+local function asJsonObject(tbl)
+  return setmetatable(tbl or {}, EMPTY_OBJECT_MT)
+end
+
+local function is_json_array(val)
+  local mt = getmetatable(val)
+  if mt and mt.__jsontype == "object" then return false end
+  local count = 0
+  local maxKey = 0
+  for k in pairs(val) do
+    if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+      return false
+    end
+    if k > maxKey then maxKey = k end
+    count = count + 1
+  end
+  if count == 0 then return true end
+  return count == maxKey
+end
 local function encode_table(val, stack)
   local res, stack = {}, stack or {}
   if stack[val] then error("circular reference") end
   stack[val] = true
-  if rawget(val, 1) ~= nil or next(val) == nil then
-    for i, v in ipairs(val) do table.insert(res, encode(v, stack)) end
+  if is_json_array(val) then
+    for i = 1, #val do res[i] = encode(val[i], stack) end
     stack[val] = nil
     return "[" .. table.concat(res, ",") .. "]"
   else
+    local n = 0
     for k, v in pairs(val) do
       if type(k) ~= "string" then k = tostring(k) end
-      table.insert(res, encode(k, stack) .. ":" .. encode(v, stack))
+      n = n + 1
+      res[n] = encode(k, stack) .. ":" .. encode(v, stack)
     end
     stack[val] = nil
     return "{" .. table.concat(res, ",") .. "}"
   end
 end
-local function encode_string(val) return '"' .. val:gsub('[%z\1-\31\\"]', escape_char) .. '"' end
-local function encode_number(val) if val ~= val or val <= -math.huge or val >= math.huge then return "null" end return string.format("%.14g", val) end
+local function sanitize_utf8(s)
+  local nextHi = s:find("[\128-\255]")
+  if not nextHi then return s end
+  local out = {}
+  local i, n = 1, #s
+  while i <= n do
+    local b = s:byte(i)
+    if b < 0x80 then
+      local hi = s:find("[\128-\255]", i)
+      if not hi then
+        out[#out + 1] = s:sub(i, n)
+        break
+      end
+      out[#out + 1] = s:sub(i, hi - 1)
+      i = hi
+    elseif b >= 0xC2 and b <= 0xDF and i + 1 <= n then
+      local b2 = s:byte(i + 1)
+      if b2 >= 0x80 and b2 <= 0xBF then
+        out[#out + 1] = s:sub(i, i + 1)
+        i = i + 2
+      else
+        out[#out + 1] = "\\uFFFD"
+        i = i + 1
+      end
+    elseif b >= 0xE0 and b <= 0xEF and i + 2 <= n then
+      local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+      local ok = (b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF)
+        and not (b == 0xE0 and b2 < 0xA0)
+        and not (b == 0xED and b2 >= 0xA0)
+      if ok then
+        out[#out + 1] = s:sub(i, i + 2)
+        i = i + 3
+      else
+        out[#out + 1] = "\\uFFFD"
+        i = i + 1
+      end
+    elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= n then
+      local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+      local ok = (b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF)
+        and not (b == 0xF0 and b2 < 0x90)
+        and not (b == 0xF4 and b2 >= 0x90)
+      if ok then
+        out[#out + 1] = s:sub(i, i + 3)
+        i = i + 4
+      else
+        out[#out + 1] = "\\uFFFD"
+        i = i + 1
+      end
+    else
+      out[#out + 1] = "\\uFFFD"
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+local function encode_string(val) return '"' .. sanitize_utf8(val:gsub('[%z\1-\31\\"]', escape_char)) .. '"' end
+local function encode_number(val)
+  if val ~= val or val <= -math.huge or val >= math.huge then return "null" end
+  if math.type and math.type(val) == "integer" then return tostring(val) end
+  return string.format("%.17g", val)
+end
 local type_func_map = { ["nil"] = encode_nil, ["table"] = encode_table, ["string"] = encode_string, ["number"] = encode_number, ["boolean"] = tostring, ["function"] = function() return "null" end, ["userdata"] = function() return "null" end }
 encode = function(val, stack) local t = type(val) local f = type_func_map[t] if f then return f(val, stack) end error("unexpected type '" .. t .. "'") end
 json.encode = encode
+
+local function codepoint_to_utf8(cp)
+  if utf8 and utf8.char then
+    local ok, ch = pcall(utf8.char, cp)
+    if ok then return ch end
+  end
+  if cp <= 0x7F then
+    return string.char(cp)
+  elseif cp <= 0x7FF then
+    return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + (cp % 0x40))
+  elseif cp <= 0xFFFF then
+    return string.char(
+      0xE0 + math.floor(cp / 0x1000),
+      0x80 + (math.floor(cp / 0x40) % 0x40),
+      0x80 + (cp % 0x40)
+    )
+  elseif cp <= 0x10FFFF then
+    return string.char(
+      0xF0 + math.floor(cp / 0x40000),
+      0x80 + (math.floor(cp / 0x1000) % 0x40),
+      0x80 + (math.floor(cp / 0x40) % 0x40),
+      0x80 + (cp % 0x40)
+    )
+  end
+  return "?"
+end
 
 local function decode_scanwhite(str, pos) return str:find("%S", pos) or #str + 1 end
 local decode
@@ -450,10 +780,47 @@ local function decode_string(str, pos)
     if str:sub(endpos, endpos) == '"' then break end
     endpos = endpos + 1
   end
-  local s = str:sub(startpos, endpos - 1)
-  s = s:gsub("\\.", function(c) return escape_char_map_inv[c:sub(2)] or c end)
-  s = s:gsub("\\u(%x%x%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
-  return s, endpos + 1
+  local raw = str:sub(startpos, endpos - 1)
+  local parts = {}
+  local i, n = 1, #raw
+  while i <= n do
+    local bs = raw:find("\\", i, true)
+    if not bs then
+      parts[#parts + 1] = raw:sub(i)
+      break
+    end
+    if bs > i then
+      parts[#parts + 1] = raw:sub(i, bs - 1)
+    end
+    local esc = raw:sub(bs + 1, bs + 1)
+    if esc == "u" then
+      local hex = raw:sub(bs + 2, bs + 5)
+      if #hex == 4 and hex:match("^%x%x%x%x$") then
+        local cp = tonumber(hex, 16)
+        i = bs + 6
+        -- Handle UTF-16 surrogate pairs (\uD800-\uDBFF followed by \uDC00-\uDFFF)
+        if cp >= 0xD800 and cp <= 0xDBFF and raw:sub(i, i + 1) == "\\u" then
+          local hex2 = raw:sub(i + 2, i + 5)
+          if #hex2 == 4 and hex2:match("^%x%x%x%x$") then
+            local cp2 = tonumber(hex2, 16)
+            if cp2 >= 0xDC00 and cp2 <= 0xDFFF then
+              cp = 0x10000 + ((cp - 0xD800) * 0x400) + (cp2 - 0xDC00)
+              i = i + 6
+            end
+          end
+        end
+        parts[#parts + 1] = codepoint_to_utf8(cp)
+      else
+        return nil, "invalid unicode escape"
+      end
+    else
+      local mapped = escape_char_map_inv[esc]
+      if not mapped then return nil, "invalid escape sequence: \\" .. esc end
+      parts[#parts + 1] = mapped
+      i = bs + 2
+    end
+  end
+  return table.concat(parts), endpos + 1
 end
 local function decode_number(str, pos)
   local numstr = str:match("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
@@ -468,38 +835,51 @@ local function decode_literal(str, pos)
   if word == "null" then return nil, pos + 4 end
   return nil, "invalid literal"
 end
-local function decode_array(str, pos)
+local function decode_array(str, pos, depth)
+  depth = (depth or 0) + 1
+  if depth > 64 then return nil, "maximum JSON nesting depth exceeded" end
   pos = pos + 1
   local arr, n = {}, 0
   pos = decode_scanwhite(str, pos)
   if str:sub(pos, pos) == "]" then return arr, pos + 1 end
   while true do
-        local val
-        val, pos = decode(str, pos)
-        n = n + 1
-        arr[n] = val
+    local val
+    val, pos = decode(str, pos, depth)
+    if type(pos) ~= "number" then return nil, pos end
+    n = n + 1
+    arr[n] = val
+    if val == nil then setmetatable(arr, {hasNull=true}) end
     pos = decode_scanwhite(str, pos)
     local c = str:sub(pos, pos)
-    if c == "]" then return arr, pos + 1 end
+    if c == "]" then
+      if getmetatable(arr) then getmetatable(arr).length=n end
+      return arr, pos + 1
+    end
     if c ~= "," then return nil, "expected ']' or ','" end
     pos = decode_scanwhite(str, pos + 1)
   end
 end
-local function decode_object(str, pos)
+local function decode_object(str, pos, depth)
+  depth = (depth or 0) + 1
+  if depth > 64 then return nil, "maximum JSON nesting depth exceeded" end
   pos = pos + 1
   local obj = {}
   pos = decode_scanwhite(str, pos)
   if str:sub(pos, pos) == "}" then return obj, pos + 1 end
   while true do
-        local key
-        key, pos = decode_string(str, pos)
-        if not key then return nil, "expected string key" end
+    if str:sub(pos, pos) ~= '"' then return nil, "expected string key" end
+    local key
+    key, pos = decode_string(str, pos)
+    if not key or type(pos) ~= "number" then return nil, pos or "expected string key" end
     pos = decode_scanwhite(str, pos)
     if str:sub(pos, pos) ~= ":" then return nil, "expected ':'" end
     pos = decode_scanwhite(str, pos + 1)
-        local val
-        val, pos = decode(str, pos)
-        obj[key] = val
+    local val
+    val, pos = decode(str, pos, depth)
+    if type(pos) ~= "number" then return nil, pos end
+    -- Retain key presence so a null extra field cannot bypass strict entry validation.
+    if val==nil then setmetatable(obj,{hasNull=true,__jsontype="object"}) end
+    obj[key] = val
     pos = decode_scanwhite(str, pos)
     local c = str:sub(pos, pos)
     if c == "}" then return obj, pos + 1 end
@@ -509,64 +889,220 @@ local function decode_object(str, pos)
 end
 local char_func_map = { ['"'] = decode_string, ["{"] = decode_object, ["["] = decode_array }
 setmetatable(char_func_map, { __index = function(t, c) if c:match("%d") or c == "-" then return decode_number end return decode_literal end })
-decode = function(str, pos)
+decode = function(str, pos, depth)
   pos = pos or 1
   pos = decode_scanwhite(str, pos)
   local c = str:sub(pos, pos)
-  return char_func_map[c](str, pos)
+  return char_func_map[c](str, pos, depth)
 end
-json.decode = decode
+json.decode = function(str)
+  if type(str) ~= "string" then return nil, "expected JSON string" end
+  local val, nextPos = decode(str, 1, 0)
+  if type(nextPos) ~= "number" then return nil, nextPos end
+  local trailing = decode_scanwhite(str, nextPos)
+  if trailing <= #str then return nil, "trailing characters after JSON value" end
+  return val
+end
 
 -- ============================================================================
 -- COMMAND HANDLERS - PROCESS & MODULES
 -- ============================================================================
 
--- Shared helper: scan for MZ PE headers via AOB and read module names from export directories.
--- Returns a list of {name, address, size, is_64bit, path, source} entries (up to maxCount).
--- Names are only taken from real PE export directories; otherwise the entry is named "Module_<HEX>".
-local function aobScanPEModules(maxCount)
-    maxCount = maxCount or 50
-    local found = {}
-    local mzScan = AOBScan("4D 5A 90 00 03 00 00 00")
-    if not mzScan or mzScan.Count == 0 then return found end
-    for i = 0, math.min(mzScan.Count - 1, maxCount - 1) do
-        local addr = tonumber(mzScan.getString(i), 16)
-        if addr then
-            local peOffset = readInteger(addr + 0x3C)
-            local moduleSize = 0
-            local realName = nil
-            if peOffset and peOffset > 0 and peOffset < 0x1000 then
-                local sizeOfImage = readInteger(addr + peOffset + 0x50)
-                if sizeOfImage then moduleSize = sizeOfImage end
-                local exportRVA = readInteger(addr + peOffset + 0x78)
-                if exportRVA and exportRVA > 0 and exportRVA < 0x10000000 then
-                    local nameRVA = readInteger(addr + exportRVA + 0x0C)
-                    if nameRVA and nameRVA > 0 and nameRVA < 0x10000000 then
-                        local name = readString(addr + nameRVA, 64)
-                        if name and #name > 0 and #name < 60 then
-                            realName = name
-                        end
-                    end
-                end
-            end
-            table.insert(found, {
-                name    = realName or ("Module_" .. string.format("%X", addr)),
-                address = toHex(addr),
-                size    = moduleSize,
-                is_64bit = false,
-                path    = "",
-                source  = realName and "export_directory" or "aob_fallback",
-                real_name = realName  -- kept for callers that need to know if it's verified
-            })
-        end
-    end
-    mzScan.destroy()
-    return found
+-- >>> BEGIN UNIT-25 Main-thread operation lifecycle <<<
+function ops.failure(code, message)
+    return {success=false, error_code=code, error=message}
 end
 
+function ops.invalid(message)
+    return ops.failure("INVALID_PARAMS", message)
+end
+
+function ops.int(n, lo, hi)
+    return type(n) == "number" and math.tointeger(n) ~= nil and n >= lo and n <= hi
+end
+
+function ops.default(value, fallback)
+    if value==nil then return fallback end
+    return value
+end
+
+function ops.text(s)
+    return type(s) == "string" and s:find("%S") and not s:find("%z")
+end
+
+function ops.address(value)
+    if type(value) ~= "number" and not ops.text(value) then return nil end
+    if type(value)=="string" then
+        if value:match("^%s*%-") then return nil end
+        local hex=value:match("^%s*0[xX](%x+)%s*$") or value:match("^%s*(%x+)%s*$")
+        if hex then
+            hex=hex:gsub("^0+","")
+            if #hex>16 or (#hex==16 and hex:sub(1,1)>"7") then return nil end
+        end
+    end
+    local ok, a = pcall(parseAddress, value)
+    if ok and ops.int(a, 1, math.maxinteger) then return math.tointeger(a) end
+end
+
+function ops.normalize(r)
+    if type(r) ~= "table" or type(r.success) ~= "boolean" then
+        return ops.failure("INTERNAL_ERROR", "Malformed handler response")
+    end
+    if not r.success then
+        if not ops.text(r.error) then
+            r.error = type(r.errors) == "table" and tostring(r.errors[1] or "CE error") or "Operation failed"
+        end
+        if type(r.error_code) ~= "string" or not r.error_code:match("^[A-Z][A-Z_0-9]*$") then
+            r.error_code = "INTERNAL_ERROR"
+        end
+        if r.error_code == "NO_PROCESS" then
+            r.hint = "Select the authorized PID from get_process_list(), then call open_process(process_id_or_name=str(pid))"
+        elseif r.error_code == "DBK_NOT_LOADED" or r.error_code == "DBVM_NOT_LOADED" then
+            r.hint = "For compatible data watches use set_data_breakpoint with a free hardware slot"
+        end
+    end
+    return r
+end
+
+function ops.elapsed(start)
+    return (getTickCount() - start) & 0xFFFFFFFF
+end
+
+function ops.target()
+    return {pid=getOpenedProcessID() or 0, handle=getOpenedProcessHandle(), generation=serverState.generation}
+end
+
+function ops.matches(t)
+    return t and t.pid ~= 0 and t.pid == getOpenedProcessID() and t.handle == getOpenedProcessHandle()
+end
+
+function ops.id()
+    _G.__CE_MCP_JOB_SEQUENCE = (_G.__CE_MCP_JOB_SEQUENCE or 0) + 1
+    return string.format("%d-%d-%d", os.time(), getTickCount(), _G.__CE_MCP_JOB_SEQUENCE)
+end
+
+function ops.discardDefault()
+    local old={fl=serverState.scan_foundlist,ms=serverState.scan_memscan}
+    serverState.scan_foundlist,serverState.scan_memscan=nil,nil
+    serverState.scan_is_unknown_first = false
+    serverState.scanCount, serverState.scanOwner = nil, nil
+    serverState.scanRange, serverState.scanBase = nil, nil
+    return ops.disposeScan(old)
+end
+
+function ops.refreshTarget()
+    if serverState.scanOwner and not ops.matches(serverState.scanOwner) then ops.discardDefault() end
+    if serverState.probeOwner and not ops.matches(serverState.probeOwner) then
+        serverState.scanProbe,serverState.probeOwner=nil,nil
+    end
+    if serverState.latest and not ops.matches(serverState.latest.owner) then serverState.latest = nil end
+end
+
+function ops.budget(p, duration)
+    local n = p._budget_ms
+    if n == nil then n = 20000 end
+    if not ops.int(n, 1, math.maxinteger) then return nil end
+    n = math.min(n, 20000)
+    if duration and duration + 50 > n then return nil end
+    return n
+end
+
+function ops.job(p, duration, async)
+    if not serverState.timerReady then
+        return nil, ops.failure("CE_API_UNAVAILABLE", "Main-thread timer unavailable")
+    end
+    local budget = async and 120000 or ops.budget(p, duration)
+    if not budget then return nil, ops.failure("TIMEOUT", "Insufficient operation budget") end
+    return {owner=ops.target(), token=ops.id(), started=getTickCount(), budget=budget, async=async}
+end
+
+function ops.pending(job)
+    serverState.jobs[job] = true
+    if job.async then
+        serverState.latest = job
+        return {success=true, scan_id=job.token, status="running"}
+    end
+    return {pending=job}
+end
+
+function ops.finish(job, result)
+    if job.result then return end
+    if job.cleanup then
+        local ok, err = pcall(job.cleanup, job)
+        if not ok or err then
+            result = ops.failure("CE_API_ERROR", "Resource cleanup failed: " .. tostring(err))
+        end
+    end
+    if job.async then
+        result.scan_id, result.status = job.token, result.success and "completed" or "failed"
+    end
+    job.result = ops.normalize(result)
+    if not job.draining then serverState.jobs[job] = nil end
+end
+
+function ops.tick()
+    ops.refreshTarget()
+    ops.expire()
+    for j in pairs(serverState.jobs) do
+        if j.draining then
+            ops.drain(j)
+        elseif j.owner.generation ~= serverState.generation or not ops.matches(j.owner) then
+            ops.finish(j, ops.failure("NO_PROCESS", "Target changed during operation"))
+        elseif ops.elapsed(j.started) >= j.budget then
+            ops.finish(j, ops.failure("TIMEOUT", "Operation deadline reached"))
+        else
+            local ok, r = pcall(j.step, j, ops.elapsed(j.started))
+            if not ok then
+                r = ops.failure(j.ms and "SCAN_ERROR" or "CE_API_ERROR", tostring(r))
+            end
+            if r and not ops.matches(j.owner) then r=ops.failure("NO_PROCESS","Target changed before reply") end
+            if r then ops.finish(j, r) end
+        end
+    end
+end
+
+function ops.startTimer()
+    if not (createTimer and getTickCount and inMainThread and getOpenedProcessHandle) then return end
+    local ok, err = pcall(function()
+        local t = createTimer(nil, false)
+        serverState.timer = t
+        t.Interval = 50
+        t.OnTimer = function()
+            if serverState.ticking or t ~= serverState.timer then return end
+            if not inMainThread() then serverState.timerReady = false return end
+            serverState.timerReady, serverState.ticking = true, true
+            local ran, why = pcall(ops.tick)
+            serverState.ticking = false
+            if not ran then log("Timer error: " .. tostring(why)) end
+            if not serverState.running and not ops.busy() then ops.stopTimer() end
+        end
+        t.Enabled = true
+    end)
+    if not ok then log("Timer unavailable: " .. tostring(err)) end
+end
+
+function ops.stopTimer()
+    local t = serverState.timer
+    serverState.timer, serverState.timerReady = nil, false
+    if t then t.Enabled = false; t.destroy() end
+end
+
+function ops.busy()
+    return next(serverState.failedScans) or next(serverState.jobs) or next(serverState.breakpoints) or next(serverState.active_watches)
+end
+
+function ops.count(map)
+    local n=0
+    for _ in pairs(map) do n=n+1 end
+    return n
+end
+-- <<< END UNIT-25 >>>
+
 function cmd_get_process_info(params)
-    -- FORCE REFRESH: Tell CE to try and reload symbols using current DBVM rights
-    pcall(reinitializeSymbolhandler)
+    -- Only force symbol reinitialization if explicitly requested (avoids expensive reloads on every call)
+    if params and params.refresh_symbols == true then
+        pcall(reinitializeSymbolhandler)
+    end
     
     local pid = getOpenedProcessID()
     if pid and pid > 0 then
@@ -595,11 +1131,9 @@ function cmd_get_process_info(params)
             end
         end
         
-        -- If still no modules, try AOB fallback for PE headers with export-directory name reading
+        -- If still no modules, run single AOB fallback scan for PE headers with export-directory name reading
         if #moduleList == 0 then
             usedAobFallback = true
-            moduleList = findModulesViaMZScan(50)
-            if #moduleList > 0 then mainModuleName = moduleList[1].name end
             local aobModules = aobScanPEModules(50)
             for idx, m in ipairs(aobModules) do
                 table.insert(moduleList, {
@@ -608,8 +1142,9 @@ function cmd_get_process_info(params)
                     size    = m.size,
                     source  = m.source
                 })
-                -- Only use as main module name if backed by a real export-directory entry
-                if idx == 1 and m.real_name then mainModuleName = m.real_name end
+                if idx == 1 and (m.real_name or (process and process ~= "")) then
+                    mainModuleName = m.real_name or m.name
+                end
             end
         end
 
@@ -625,17 +1160,21 @@ function cmd_get_process_info(params)
 
         -- Use the best available module-derived process name
         local name = mainModuleName or (moduleList[1] and moduleList[1].name) or "UnknownProcess"
+        local is64 = targetIs64Bit() == true
 
         return {
             success = true,
             process_id = pid,
             process_name = name,
+            is_64bit = is64,
+            arch = is64 and "x64" or "x86",
+            pointer_size = is64 and 8 or 4,
             module_count = #moduleList,
             modules = moduleList,
             used_aob_fallback = usedAobFallback
         }
     end
-    return { success = false, error = "No process attached" }
+    return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
 end
 
 function cmd_enum_modules(params)
@@ -662,20 +1201,8 @@ function cmd_enum_modules(params)
         end
     end
     
-    -- Fallback: If no modules found, try to find them via MZ header scan with export-directory name reading
+    -- Fallback: If no modules found, run single MZ header AOB scan with export-directory name reading
     if #result == 0 then
-        local fallback = findModulesViaMZScan(50)
-        for _, m in ipairs(fallback) do
-            table.insert(result, {
-                name = m.name,
-                address = m.address,
-                size = m.size,
-                is_64bit = false,
-                path = "",
-                source = m.source
-            })
-        end
-
         local aobModules = aobScanPEModules(50)
         for _, m in ipairs(aobModules) do
             table.insert(result, {
@@ -706,13 +1233,13 @@ end
 
 function cmd_get_symbol_address(params)
     local symbol = params.symbol or params.name
-    if not symbol then return { success = false, error = "No symbol name" } end
+    if not symbol then return { success = false, error_code = "INVALID_PARAMS", error = "No symbol name" } end
     
     local addr = getAddressSafe(symbol)
     if addr then
         return { success = true, symbol = symbol, address = toHex(addr), value = addr }
     end
-    return { success = false, error = "Symbol not found: " .. symbol }
+    return { success = false, error_code = "NOT_FOUND", error = "Symbol not found: " .. symbol }
 end
 
 -- ============================================================================
@@ -720,51 +1247,196 @@ end
 -- ============================================================================
 
 function cmd_read_memory(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     local size = math.max(1, math.min(params.size or 256, 1048576))  -- 1 MB max
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local bytes = readBytes(addr, size, true)
-    if not bytes then return { success = false, error = "Failed to read at " .. toHex(addr) } end
+    if not bytes then return { success = false, error_code = "INVALID_ADDRESS", error = "Failed to read at " .. toHex(addr) } end
     
     local hex = {}
     for i, b in ipairs(bytes) do hex[i] = string.format("%02X", b) end
     
-    return { 
-        success = true, 
-        address = toHex(addr), 
-        size = #bytes, 
-        data = table.concat(hex, " "),
-        bytes = bytes
+    -- Omit redundant integer array on large reads (>4 KB) unless explicitly requested
+    local includeBytes = params.include_bytes
+    if includeBytes == nil then
+        includeBytes = (#bytes <= 4096)
+    end
+
+    local resp = {
+        success = true,
+        address = toHex(addr),
+        size = #bytes,
+        data = table.concat(hex, " ")
     }
+    if includeBytes then
+        resp.bytes = bytes
+    end
+    return resp
 end
 
+-- >>> BEGIN UNIT-25 Typed observations <<<
+function ops.readNumber(a,t)
+    if t=="byte" then
+        local bytes=readBytes(a,1,true)
+        return bytes and bytes[1]
+    elseif t=="word" then return readSmallInteger(a)
+    elseif t=="dword" then return readInteger(a)
+    elseif t=="qword" then return readQword(a)
+    elseif t=="float" then return readFloat(a)
+    elseif t=="double" then return readDouble(a) end
+end
+
+function ops.entries(p,limit)
+    local ok,err=requireProcess()
+    if not ok then return nil,err end
+    local es=p.entries
+    if type(es)~="table" or (getmetatable(es) or {}).hasNull or not is_json_array(es)
+        or #es<1 or #es>limit then return nil,ops.invalid("Invalid entry list") end
+    local types={byte=true,word=true,dword=true,qword=true,float=true,double=true}
+    local rows={}
+    for i,e in ipairs(es) do
+        if type(e)~="table" or (getmetatable(e) or {}).hasNull or ops.count(e)~=2 or not types[e.type] or not ops.text(e.address) then
+            return nil,ops.invalid("Invalid numeric entry at index "..(i-1))
+        end
+        local a=ops.address(e.address)
+        rows[i]={addr=a,type=e.type,index=i-1,address=a and toHex(a)}
+    end
+    return rows
+end
+
+function ops.read(row)
+    if not row.addr then return nil,ops.failure("INVALID_ADDRESS","Cannot resolve address") end
+    local ok,n=pcall(ops.readNumber,row.addr,row.type)
+    if not ok then return nil,ops.failure("CE_API_ERROR","Read failed") end
+    if n==nil then return nil,ops.failure("INVALID_ADDRESS","Unreadable address") end
+    if type(n)~="number" or n~=n or math.abs(n)==math.huge or
+        (row.type=="qword" and math.type(n)~="integer") then
+        return nil,ops.failure("CE_API_ERROR","Invalid numeric result")
+    end
+    return n,{success=true,value=row.type=="qword" and tostring(n) or n}
+end
+
+function cmd_batch_read(params)
+    local rows,err=ops.entries(params,100)
+    if not rows then return err end
+    local owner=ops.target()
+    for i,row in ipairs(rows) do
+        if not ops.matches(owner) then return ops.failure("NO_PROCESS","Target changed") end
+        local _,r=ops.read(row)
+        r.type,r.address,r.index=row.type,row.address,row.index
+        rows[i]=r
+    end
+    return {success=true,returned=#rows,results=rows}
+end
+
+function ops.sampleStep(j,elapsed)
+    local slot=math.floor(math.min(elapsed,j.duration)/j.interval)
+    if slot>=j.nextSlot then
+        for _,row in ipairs(j.rows) do
+            local n,obs=ops.read(row)
+            obs.elapsed_ms=elapsed
+            row.values[#row.values+1]=obs
+            row.missed=row.missed+slot-j.nextSlot
+            if n then
+                if row.prev and slot==j.nextSlot and row.prev~=n then row.changes=row.changes+1 end
+                row.min=math.min(row.min or n,n)
+                row.max=math.max(row.max or n,n)
+            end
+            row.prev=n
+        end
+        j.nextSlot=slot+1
+    end
+    if elapsed<j.duration then return end
+    for _,row in ipairs(j.rows) do
+        row.success=row.min~=nil
+        if not row.success then
+            row.error,row.error_code=row.values[1].error,row.values[1].error_code
+        elseif row.type=="qword" then
+            row.min,row.max=tostring(row.min),tostring(row.max)
+        end
+        row.prev,row.addr=nil,nil
+    end
+    return {success=true,returned=#j.rows,results=j.rows}
+end
+
+function cmd_sample_addresses(params)
+    local duration,interval=ops.default(params.duration_ms,1000),ops.default(params.interval_ms,100)
+    if not ops.int(duration,50,10000) or not ops.int(interval,50,duration) or duration//interval>100 then
+        return ops.invalid("Invalid sampling schedule")
+    end
+    local rows,err=ops.entries(params,20)
+    if not rows then return err end
+    local j,why=ops.job(params,duration)
+    if not j then return why end
+    for _,row in ipairs(rows) do row.values,row.missed,row.changes={},0,0 end
+    j.rows,j.duration,j.interval,j.nextSlot,j.step=rows,duration,interval,0,ops.sampleStep
+    ops.sampleStep(j,0)
+    return ops.pending(j)
+end
+
+function cmd_export_table_xml(params)
+    if next(params) then return ops.invalid("No filename or parameters accepted") end
+    if not createMemoryStream or not saveTable then return ops.failure("CE_API_UNAVAILABLE","Stream export unavailable") end
+    local stream
+    local ok,r=pcall(function()
+        stream=assert(createMemoryStream())
+        local saved,msg=saveTable(stream,true)
+        if saved==false then return ops.failure("CE_API_ERROR",msg or "Table serialization failed") end
+        local n=stream.Size
+        if not n or n==0 then return ops.failure("CE_API_UNAVAILABLE","No stream output") end
+        if n>1048576 then return ops.failure("OUT_OF_RESOURCES","Table exceeds 1 MiB") end
+        stream.Position=0
+        local parts={}
+        for i=1,n,1024 do
+            local len=math.min(1024,n-i+1)
+            local bytes=stream.read(len)
+            assert(bytes and #bytes==len,"Short stream read")
+            parts[#parts+1]=string.char(table.unpack(bytes))
+        end
+        local xml=table.concat(parts)
+        assert(utf8.len(xml) and not xml:find("%z"),"Invalid UTF-8 XML")
+        return {success=true,xml=xml,size_bytes=n}
+    end)
+    if stream then
+        local released=pcall(function() stream.destroy() end)
+        if not released then return ops.failure("CE_API_ERROR","Stream cleanup failed") end
+    end
+    if not ok then return ops.failure("CE_API_ERROR","Table stream export failed") end
+    return r
+end
+-- <<< END UNIT-25 >>>
+
 function cmd_read_integer(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     local itype = params.type or "dword"
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_ADDRESS" } end
     
-    local val
-    if itype == "byte" then
-        local b = readBytes(addr, 1, true)
-        if b and #b > 0 then val = b[1] end
-    elseif itype == "word" then val = readSmallInteger(addr)
-    elseif itype == "dword" then val = readInteger(addr)
-    elseif itype == "qword" then val = readQword(addr)
-    elseif itype == "float" then val = readFloat(addr)
-    elseif itype == "double" then val = readDouble(addr)
-    else return { success = false, error = "Unknown type: " .. tostring(itype) } end
+    local isFloat = itype == "float" or itype == "double"
+    if not isFloat and itype ~= "byte" and itype ~= "word" and itype ~= "dword" and itype ~= "qword" then
+        return ops.invalid("Unknown type: " .. tostring(itype))
+    end
+    local val=ops.readNumber(addr,itype)
+    if val == nil then return { success = false, error = "Failed to read at " .. toHex(addr), error_code = "INVALID_ADDRESS" } end
     
-    if val == nil then return { success = false, error = "Failed to read at " .. toHex(addr) } end
-    
-    return { success = true, address = toHex(addr), value = val, type = itype, hex = toHex(val) }
+    local resp = { success = true, address = toHex(addr), value = val, type = itype }
+    if not isFloat then
+        resp.hex = toHex(val)
+    end
+    return resp
 end
 
 function cmd_read_string(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     local maxlen = params.max_length or 256
     local wide = params.wide or false
@@ -773,7 +1445,7 @@ function cmd_read_string(params)
     local encoding = params.encoding or (wide and "utf16le" or "utf8")
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local parts = {}
     local rawLen = 0
@@ -860,15 +1532,17 @@ function cmd_read_string(params)
     end
 
     local sanitized = table.concat(parts)
-    return { success = true, address = toHex(addr), value = sanitized, encoding = encoding, wide = (encoding == "utf16le"), length = rawLen, raw_length = #sanitized }
+    return { success = true, address = toHex(addr), value = sanitized, encoding = encoding, wide = (encoding == "utf16le"), length = #sanitized, raw_length = rawLen }
 end
 
 function cmd_read_pointer(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local base = params.base or params.address
     local offsets = params.offsets or {}
     
     if type(base) == "string" then base = getAddressSafe(base) end
-    if not base then return { success = false, error = "Invalid base address" } end
+    if not base then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid base address" } end
     
     local currentAddr = base
     local path = { toHex(base) }
@@ -877,7 +1551,7 @@ function cmd_read_pointer(params)
         -- Use readPointer for 32/64-bit compatibility (readInteger on 32-bit, readQword on 64-bit)
         local ptr = readPointer(currentAddr)
         if not ptr then
-            return { success = false, error = "Failed to read pointer at " .. toHex(currentAddr), path = path }
+            return { success = false, error_code = "INVALID_ADDRESS", error = "Failed to read pointer at " .. toHex(currentAddr), path = path }
         end
         currentAddr = ptr + offset
         table.insert(path, toHex(currentAddr))
@@ -899,11 +1573,13 @@ end
 -- ============================================================================
 
 function cmd_aob_scan(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local pattern = params.pattern
     local protection = params.protection or "+X"
     local limit = params.limit or 100
     
-    if not pattern then return { success = false, error = "No pattern provided" } end
+    if not pattern then return { success = false, error_code = "INVALID_PARAMS", error = "No pattern provided" } end
     
     local results = AOBScan(pattern, protection)
     if not results then return { success = true, count = 0, addresses = {} } end
@@ -922,87 +1598,358 @@ function cmd_aob_scan(params)
     return { success = true, count = #addresses, pattern = pattern, addresses = addresses }
 end
 
-function cmd_scan_all(params)
-    local value = params.value
-    local vtype = params.type or "dword"
-
-    local scanOpt = resolveScanOption(params.scan_option or "exact")
-    if not scanOpt then
-        return { success = false, error = "Unknown scan_option '" .. tostring(params.scan_option) .. "'. Valid: " .. SCAN_OPTION_NAMES, error_code = "INVALID_PARAMS" }
+-- >>> BEGIN UNIT-25 Scan ownership <<<
+function ops.modules()
+    local ok, list = pcall(enumModules, getOpenedProcessID())
+    if not ok or type(list) ~= "table" or #list == 0 then
+        return nil, ops.failure("CE_API_UNAVAILABLE", "Cannot enumerate target modules")
     end
-    if scanOpt ~= soExactValue and scanOpt ~= soUnknownValue and scanOpt ~= soValueBetween
-       and scanOpt ~= soBiggerThan and scanOpt ~= soSmallerThan then
-        return { success = false, error = "scan_option '" .. tostring(params.scan_option) .. "' is only valid for next_scan. First scan supports: exact, unknown, between, bigger, smaller", error_code = "INVALID_PARAMS" }
+    local modules = {}
+    for _, m in ipairs(list) do
+        local size = m.Size
+        if not size and getModuleSize then
+            local found, n = pcall(getModuleSize, m.Name)
+            if found then size = n end
+        end
+        if not ops.text(m.Name) or not ops.int(m.Address, 1, math.maxinteger)
+            or not ops.int(size, 1, math.maxinteger - m.Address) then
+            return nil, ops.failure("CE_API_UNAVAILABLE", "Invalid module bounds")
+        end
+        modules[#modules+1] = {name=m.Name, base=m.Address, last=m.Address+size-1}
     end
-
-    local input1, input2, inputErr = resolveScanInputs(scanOpt, value, params.value2)
-    if inputErr then
-        return { success = false, error = inputErr, error_code = "INVALID_PARAMS" }
-    end
-
-    local varType = vtDword
-    if vtype == "byte" then varType = vtByte
-    elseif vtype == "word" then varType = vtWord
-    elseif vtype == "qword" then varType = vtQword
-    elseif vtype == "float" then varType = vtSingle
-    elseif vtype == "double" then varType = vtDouble
-    elseif vtype == "string" then varType = vtString end
-
-    local ms = createMemScan()
-
-    -- Use specific protection flags if provided (defaults to +W-C from Python)
-    -- CRITICAL: Limit scan to User Mode space (0x7FFFFFFFFFFFFFFF) to prevent BSODs in Kernel/Guard regions
-    local protect = params.protection or "+W-C"
-    ms.firstScan(scanOpt, varType, rtRounded, input1, input2, 0, 0x7FFFFFFFFFFFFFFF, protect, fsmNotAligned, "1", false, false, false, false)
-    ms.waitTillDone()
-
-    local fl = createFoundList(ms)
-    fl.initialize()
-    local count = fl.getCount()
-    
-    if serverState.scan_foundlist then
-        pcall(function() serverState.scan_foundlist.destroy() end)
-        serverState.scan_foundlist = nil
-    end
-    if serverState.scan_memscan then
-        pcall(function() serverState.scan_memscan.destroy() end)
-        serverState.scan_memscan = nil
-    end
-
-    serverState.scan_memscan = ms
-    serverState.scan_foundlist = fl
-    serverState.scan_is_unknown_first = (scanOpt == soUnknownValue)
-
-    -- unknown-initial-value scans report 0 via the foundlist; see resolveScanResultCount()
-    if scanOpt == soUnknownValue then
-        count = resolveScanResultCount(ms, count)
-    end
-
-    return { success = true, count = count }
+    return modules
 end
 
+function ops.bounds(p)
+    local ceiling = targetIs64Bit() and math.maxinteger or 0xFFFFFFFF
+    if p.module ~= nil then
+        if p.start_address ~= nil or p.stop_address ~= nil or not ops.text(p.module) then
+            return nil, ops.invalid("Choose a module or address range")
+        end
+        local list, err = ops.modules()
+        if not list then return nil, err end
+        local match
+        for _, m in ipairs(list) do
+            if m.name:lower() == p.module:lower() then
+                if match then return nil, ops.invalid("Ambiguous module name") end
+                match = m
+            end
+        end
+        if not match then return nil, ops.failure("NOT_FOUND", "Module not found") end
+        if match.last > ceiling then return nil, ops.invalid("Module exceeds address space") end
+        return match.base, match.last
+    end
+    local function endpoint(v, fallback)
+        if v == nil then return fallback end
+        if v == 0 or (type(v) == "string" and (v:match("^0+$") or v:match("^0[xX]0+$"))) then return 0 end
+        return ops.address(v)
+    end
+    local lo, hi = endpoint(p.start_address, 0), endpoint(p.stop_address, ceiling)
+    if not lo or not hi then return nil, ops.failure("INVALID_ADDRESS", "Invalid scope endpoint") end
+    if lo > hi or hi > ceiling then return nil, ops.invalid("Scope out of range") end
+    return lo, hi
+end
+
+function ops.foundAddress(fl, i)
+    local s = fl.getAddress(i)
+    if type(s) ~= "string" then return nil end
+    return tonumber((s:gsub("^0[xX]", "")), 16)
+end
+
+function ops.disposeScan(j)
+    -- A destructor that throws can already have freed the native object.
+    -- Quarantine its owner and block reload instead of risking double free.
+    if serverState.failedScans[j] then return false end
+    for _,key in ipairs({"previous","fl","ms"}) do
+        if j[key] then
+            local ok,released=pcall(function() return j[key].destroy() end)
+            if not ok or released==false then
+                serverState.failedScans[j]=true
+                log("Native scan cleanup failed. Restart CE before acquiring another scan.")
+                return false
+            end
+            j[key]=nil
+        end
+    end
+    if serverState.scanJob == j then serverState.scanJob=nil end
+    return true
+end
+
+-- A bounded probe determines the stop convention and whether waits actually
+-- return a boolean. Older bindings can silently ignore timeout arguments.
+function ops.probeScan()
+    if serverState.scanProbe then return serverState.scanProbe end
+    local probe, temp = {}, {}
+    local ok = pcall(function()
+        local modules = assert(ops.modules())
+        local base = modules[1].base
+        local bytes = assert(readBytes(base, 64, true))
+        assert(#bytes == 64)
+        local ms = assert(createMemScan())
+        temp.ms = ms
+        local signal = false
+        local callback = pcall(function() ms.OnScanDone=function() signal=true end end)
+        local started=ms.firstScan(soExactValue, vtByte, rtRounded, tostring(bytes[33]), nil, base+1, base+32,
+                     "*X*W*C", fsmNotAligned, "1", false, false, false, false)
+        assert(started~=false)
+        temp.startedNative=true
+        local timed = getCEVersion and getCEVersion() >= 7.7
+        local done = timed and ms.waitTillDone(1)
+        if not done then assert(ms.waitTillDone()~=false) end
+        temp.done=true
+        probe.timed = timed and type(done) == "boolean"
+        probe.callback = callback and signal
+        probe.terminate = probe.timed and type(ms.terminateScan) == "function"
+        temp.fl = assert(createFoundList(ms))
+        temp.fl.initialize()
+        local expected = {}
+        for i=2,32 do if bytes[i] == bytes[33] then expected[base+i-1]=true end end
+        local inclusive = false
+        for i=0,temp.fl.getCount()-1 do
+            local a = ops.foundAddress(temp.fl,i)
+            if a == base+32 then inclusive=true
+            else assert(expected[a]); expected[a]=nil end
+        end
+        assert(not next(expected))
+        probe.adjust = inclusive and 0 or 1
+    end)
+    if temp.startedNative and not temp.done then
+        serverState.failedScans[temp]=true
+        log("Scan probe completion unknown. Restart CE.")
+    else
+        ops.disposeScan(temp)
+    end
+    if not ok then probe={} end
+    serverState.probeOwner=ops.target()
+    serverState.scanProbe=probe
+    return probe
+end
+
+function ops.isDone(j)
+    if j.timed then return j.ms.waitTillDone(1) == true end
+    if not j.signaled then return false end
+    j.ms.waitTillDone()
+    j.ms.OnScanDone=nil
+    return true
+end
+
+function ops.drain(j)
+    if not ops.isDone(j) then return end
+    ops.disposeScan(j)
+    serverState.jobs[j]=nil
+end
+
+function ops.cleanupScan(j)
+    if j.startedNative and not j.done then
+        j.draining=true
+        serverState.jobs[j]=true
+        if j.terminate then pcall(function() j.ms.terminateScan(false) end) end
+    else
+        if not ops.disposeScan(j) then return "Scan destruction failed. Restart CE." end
+    end
+end
+
+-- CE can round the lower endpoint down. Keep a window into the sorted
+-- FoundList, including after refinement, without copying millions of hits.
+function ops.scanWindow(fl, count, scope)
+    if not scope or count==0 then return 0,count end
+    local function lower(bound, after)
+        local left,right=0,count
+        while left<right do
+            local mid=left+(right-left)//2
+            local a=assert(ops.foundAddress(fl,mid),"Invalid scan address")
+            if a<bound or (after and a==bound) then left=mid+1 else right=mid end
+        end
+        return left
+    end
+    local first=lower(scope.lo,false)
+    local last=lower(scope.last,true)
+    assert(first<=last,"Unordered scan addresses")
+    return first,last-first
+end
+
+function ops.scanStep(j)
+    if not j.legacy and not ops.isDone(j) then return end
+    j.done=true
+    local supported, err = pcall(function() return j.ms.ErrorString end)
+    if supported and ops.text(err) then return ops.failure("SCAN_ERROR",err) end
+    if j.previous then
+        local previous={fl=j.previous}
+        j.previous=nil
+        if not ops.disposeScan(previous) then
+            serverState.failedScans[j]=true
+            return ops.failure("CE_API_ERROR","Cannot retire scan results")
+        end
+    end
+    j.fl=assert(createFoundList(j.ms))
+    assert(j.fl.initialize() ~= false, "Cannot initialize scan results")
+    local count = j.fl.getCount()
+    local base=0
+    if j.unknown then
+        count=resolveScanResultCount(j.ms,count)
+        if j.scope and count>0 and count-1>j.scope.hi-j.scope.lo then
+            return ops.failure("CE_API_UNAVAILABLE","CE widened the unknown scan. Use page-aligned bounds.")
+        end
+    elseif j.scope then
+        base,count=ops.scanWindow(j.fl,count,j.scope)
+    end
+    if not ops.matches(j.owner) then return ops.failure("NO_PROCESS","Target changed") end
+    if not j.legacy and ops.elapsed(j.started)>=j.budget then return ops.failure("TIMEOUT","Scan deadline reached") end
+    if j.complete then
+        local result = j.complete(j,count)
+        if not ops.matches(j.owner) then return ops.failure("NO_PROCESS","Target changed") end
+        if ops.elapsed(j.started)>=j.budget then return ops.failure("TIMEOUT","Scan deadline reached") end
+        return result
+    end
+    if not ops.discardDefault() then return ops.failure("CE_API_ERROR","Cannot release prior scan") end
+    serverState.scanOwner,serverState.scanCount=j.owner,count
+    serverState.scanRange,serverState.scanBase=j.scope,base
+    serverState.scan_is_unknown_first=j.unknown
+    serverState.scan_memscan,serverState.scan_foundlist=j.ms,j.fl
+    j.ms,j.fl=nil,nil
+    return {success=true,count=count}
+end
+
+function ops.launch(p, spec)
+    if serverState.scanJob then return ops.failure("BRIDGE_BUSY","Scan in progress") end
+    if not createMemScan or not createFoundList then return ops.failure("CE_API_UNAVAILABLE","MemScan unavailable") end
+    local probe=not next(serverState.failedScans) and ops.probeScan()
+    if not probe or next(serverState.failedScans) then
+        return ops.failure("CE_API_UNAVAILABLE","Scan cleanup unconfirmed. Restart CE.")
+    end
+    if spec.scoped then
+        if not probe.adjust or spec.hi > math.maxinteger-probe.adjust then
+            return ops.failure("CE_API_UNAVAILABLE","Cannot guarantee requested scan bounds")
+        end
+        spec.hi=spec.hi+probe.adjust
+    end
+    local legacy=not serverState.timerReady or not (probe.timed or probe.callback)
+    local j,err
+    if legacy then
+        if spec.async or spec.complete then return ops.failure("CE_API_UNAVAILABLE","No nonblocking scan completion") end
+        log("Legacy blocking scan: CE GUI will wait for completion")
+        j={legacy=true,owner=ops.target()}
+    else
+        j,err=ops.job(p,nil,spec.async)
+        if not j then return err end
+    end
+    j.scope=spec.refine and serverState.scanRange or spec.scope
+    j.timed,j.terminate=probe.timed,probe.terminate
+    j.step,j.cleanup,j.complete,j.unknown=ops.scanStep,ops.cleanupScan,spec.complete,spec.option==soUnknownValue
+    serverState.scanJob=j
+    if not spec.complete then serverState.latest=nil end
+    local ok,result=pcall(function()
+        if spec.refine then
+            -- Release the result files but retain CE's attached FoundList object
+            -- until the native refinement finishes. Destroying it here stalls CE 7.7.
+            j.ms,j.previous=serverState.scan_memscan,serverState.scan_foundlist
+            serverState.scan_memscan,serverState.scan_foundlist=nil,nil
+            ops.discardDefault()
+            j.previous.deinitialize()
+        else
+            j.ms=assert(createMemScan())
+        end
+        local ms=j.ms
+        if not legacy and not j.timed then ms.OnScanDone=function() j.signaled=true end end
+        local started
+        if spec.refine then
+            started=ms.nextScan(spec.option,rtRounded,spec.a,spec.b,false,false,false,false,false)
+        else
+            started=ms.firstScan(spec.option,spec.kind,rtRounded,spec.a,spec.b,spec.lo,spec.hi,
+                spec.protection,spec.align=="1" and fsmNotAligned or fsmAligned,spec.align,
+                spec.hex==true,false,false,false)
+        end
+        assert(started~=false,"CE rejected scan")
+        j.startedNative=true
+        if legacy then
+            ms.waitTillDone()
+            return ops.scanStep(j)
+        end
+        return ops.pending(j)
+    end)
+    if not ok or legacy then
+        ops.finish(j,ok and result or ops.failure("SCAN_ERROR",tostring(result)))
+        return j.result
+    end
+    return result
+end
+
+function ops.scan(p, async, refine)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    if serverState.scanJob then return ops.failure("BRIDGE_BUSY","Scan in progress") end
+    if refine and not serverState.scan_memscan then return ops.failure("NOT_FOUND","Run scan_all first") end
+    if (p.scan_option~=nil and not ops.text(p.scan_option)) or
+       (refine and p.scan_type~=nil and not ops.text(p.scan_type)) or
+       (p.protection~=nil and type(p.protection)~="string") then
+        return ops.invalid("Invalid scan options")
+    end
+    local opt=resolveScanOption(p.scan_option or (refine and p.scan_type) or "exact")
+    if not opt or (refine and opt==soUnknownValue) or (not refine and opt~=soExactValue and
+        opt~=soUnknownValue and opt~=soValueBetween and opt~=soBiggerThan and opt~=soSmallerThan) then
+        return ops.invalid("Invalid scan option for this stage")
+    end
+    local a,b,why=resolveScanInputs(opt,p.value,p.value2)
+    if why then return ops.invalid(why) end
+    if refine then return ops.launch(p,{refine=true,option=opt,a=a,b=b}) end
+    local types={byte=vtByte,word=vtWord,dword=vtDword,qword=vtQword,float=vtSingle,double=vtDouble,string=vtString}
+    local widths={byte=1,word=2,dword=4,qword=8,float=4,double=8,string=1}
+    local t=ops.default(p.type,"dword")
+    if not types[t] then return ops.invalid("Unsupported scan type") end
+    local align=p.alignment
+    if align==nil then align=tostring(widths[t]) end
+    if not ({["1"]=true,["2"]=true,["4"]=true,["8"]=true})[align] or (t=="string" and align~="1") then
+        return ops.invalid("Invalid alignment")
+    end
+    local lo,hi=ops.bounds(p)
+    if not lo then return hi end
+    local scoped=p.module~=nil or p.start_address~=nil or p.stop_address~=nil
+    local width=t=="string" and a and #a or widths[t]
+    if scoped and hi-lo < width-1 then return ops.invalid("Range too small for value") end
+    local scope=scoped and {lo=lo,hi=hi,last=hi-(width-1)} or nil
+    return ops.launch(p,{scope=scope,option=opt,kind=types[t],a=a,b=b,lo=lo,hi=hi,align=align,
+        protection=p.protection or "+W-C",async=async,scoped=scoped})
+end
+
+function cmd_scan_all(params)
+    return ops.scan(params,false,false)
+end
+
+function cmd_start_scan(params)
+    return ops.scan(params,true,false)
+end
+
+function cmd_poll_scan(params)
+    if not ops.text(params.scan_id) then return ops.invalid("Expected scan_id") end
+    local j=serverState.latest
+    if not j or params.scan_id~=j.token then return ops.failure("NOT_FOUND","Unknown scan_id. Start a new scan.") end
+    return j.result or {success=true,scan_id=j.token,status="running"}
+end
+-- <<< END UNIT-25 >>>
+
 function cmd_get_scan_results(params)
+    local ok, err = requireProcess()
+    if not ok then return err end
+    if serverState.scanJob then return ops.failure("BRIDGE_BUSY", "Scan in progress") end
     -- limit: preferred param; max: backward-compat alias
-    local limit = params.limit or params.max or 100
-    limit = math.max(1, math.min(limit, 10000))
-    local offset = math.max(0, params.offset or 0)
+    local limit = ops.default(params.limit,ops.default(params.max,100))
+    local offset = ops.default(params.offset,0)
+    if not ops.int(limit,1,10000) or not ops.int(offset,0,9007199254740991) then
+        return ops.invalid("Invalid scan page")
+    end
 
     if not serverState.scan_foundlist then
-        return { success = false, error = "No scan results. Run scan_all first." }
+        return ops.failure("NOT_FOUND", "No scan results. Run scan_all first.")
     end
 
     local fl = serverState.scan_foundlist
-    local total = fl.getCount()
+    local total = serverState.scanCount
     local results = {}
 
     -- NOTE: unknown-initial-value scans are not individually enumerable via the
     -- foundlist (see resolveScanResultCount()); report the scanned-address total
     -- and signal it so an empty result list isn't mistaken for a scan failure.
     if serverState.scan_is_unknown_first then
-        local ms = serverState.scan_memscan
-        if ms then
-            total = resolveScanResultCount(ms, total)
-        end
         return {
             success = true,
             total = total,
@@ -1018,9 +1965,17 @@ function cmd_get_scan_results(params)
 
     local endIdx = math.min(offset + limit, total) - 1
 
-    for i = offset, endIdx do
+    for index = offset, endIdx do
+        local i = serverState.scanBase + index
         -- IMPORTANT: Ensure address has 0x prefix for consistency with all other commands
         local addrStr = fl.getAddress(i)
+        local scope=serverState.scanRange
+        if scope then
+            local a=ops.foundAddress(fl,i)
+            if not a or a<scope.lo or a>scope.last then
+                return ops.failure("SCAN_ERROR","Out-of-range scan result")
+            end
+        end
         if addrStr and not addrStr:match("^0x") and not addrStr:match("^0X") then
             addrStr = "0x" .. addrStr
         end
@@ -1038,119 +1993,90 @@ end
 -- ============================================================================
 
 function cmd_next_scan(params)
-    local value = params.value
-    -- scan_option is the v12 name; scan_type is kept as a backward-compat alias
-    local scanType = params.scan_option or params.scan_type or "exact"
-
-    if not serverState.scan_memscan then
-        return { success = false, error = "No previous scan. Run scan_all first." }
-    end
-
-    local ms = serverState.scan_memscan
-    local scanOpt = resolveScanOption(scanType)
-    if not scanOpt then
-        return { success = false, error = "Unknown scan_option '" .. tostring(scanType) .. "'. Valid: " .. SCAN_OPTION_NAMES, error_code = "INVALID_PARAMS" }
-    end
-    if scanOpt == soUnknownValue then
-        return { success = false, error = "scan_option 'unknown' is only valid for scan_all", error_code = "INVALID_PARAMS" }
-    end
-
-    local input1, input2, inputErr = resolveScanInputs(scanOpt, value, params.value2)
-    if inputErr then
-        return { success = false, error = inputErr, error_code = "INVALID_PARAMS" }
-    end
-
-    ms.nextScan(scanOpt, rtRounded, input1, input2, false, false, false, false, false)
-    ms.waitTillDone()
-
-    if serverState.scan_foundlist then
-        serverState.scan_foundlist.destroy()
-    end
-    local fl = createFoundList(ms)
-    fl.initialize()
-    serverState.scan_foundlist = fl
-    serverState.scan_is_unknown_first = false
-    
-    return { success = true, count = fl.getCount() }
+    return ops.scan(params,false,true)
 end
 
 function cmd_write_integer(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory writing")
+    if blocked then return blocked end
     local addr = params.address
     local value = params.value
     local vtype = params.type or "dword"
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_ADDRESS" } end
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return { success = false, error = "Value must be a finite number", error_code = "INVALID_PARAMS" }
+    end
 
     if vtype == "byte" then
-        if type(value) ~= "number" or value < 0 or value > 0xFF then
-            return { success = false, error = "Value too large for type", error_code = "INVALID_PARAMS" }
+        if value < -128 or value > 0xFF then
+            return { success = false, error = "Value out of range for byte (-128..255)", error_code = "INVALID_PARAMS" }
         end
     elseif vtype == "word" or vtype == "2bytes" then
-        if type(value) ~= "number" or value < 0 or value > 0xFFFF then
-            return { success = false, error = "Value too large for type", error_code = "INVALID_PARAMS" }
+        if value < -32768 or value > 0xFFFF then
+            return { success = false, error = "Value out of range for word (-32768..65535)", error_code = "INVALID_PARAMS" }
         end
     elseif vtype == "dword" or vtype == "4bytes" then
-        if type(value) ~= "number" or value < 0 or value > 0xFFFFFFFF then
-            return { success = false, error = "Value too large for type", error_code = "INVALID_PARAMS" }
+        if value < -2147483648 or value > 0xFFFFFFFF then
+            return { success = false, error = "Value out of range for dword (-2147483648..4294967295)", error_code = "INVALID_PARAMS" }
         end
     end
 
-    local ok, err
+    local ok, res
     if vtype == "byte" then
-        ok, err = pcall(writeByte, addr, value)
+        ok, res = pcall(writeByte, addr, value)
     elseif vtype == "word" or vtype == "2bytes" then
-        ok, err = pcall(writeSmallInteger, addr, value)
+        ok, res = pcall(writeSmallInteger, addr, value)
     elseif vtype == "dword" or vtype == "4bytes" then
-        ok, err = pcall(writeInteger, addr, value)
+        ok, res = pcall(writeInteger, addr, value)
     elseif vtype == "qword" or vtype == "8bytes" then
-        ok, err = pcall(writeQword, addr, value)
+        ok, res = pcall(writeQword, addr, value)
     elseif vtype == "float" then
-        ok, err = pcall(writeFloat, addr, value)
+        ok, res = pcall(writeFloat, addr, value)
     elseif vtype == "double" then
-        ok, err = pcall(writeDouble, addr, value)
+        ok, res = pcall(writeDouble, addr, value)
     else
-        return { success = false, error = "Unknown type: " .. tostring(vtype) }
+        return { success = false, error = "Unknown type: " .. tostring(vtype), error_code = "INVALID_PARAMS" }
     end
 
-    if not ok then
-        return { success = false, error = "Write failed: " .. tostring(err), address = toHex(addr) }
-    end
+    local writeErr = _checkWriteResult(ok, res, addr)
+    if writeErr then return writeErr end
 
     return { success = true, address = toHex(addr), value = value, type = vtype }
 end
 
 function cmd_write_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory writing")
+    if blocked then return blocked end
     local addr = params.address
     local bytes = params.bytes
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-    if not bytes or #bytes == 0 then return { success = false, error = "No bytes provided" } end
+    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_ADDRESS" } end
+    if not bytes or #bytes == 0 then return { success = false, error = "No bytes provided", error_code = "INVALID_PARAMS" } end
     
-    local ok, err = pcall(writeBytes, addr, bytes)
-    
-    if not ok then
-        return { success = false, error = "Write failed: " .. tostring(err), address = toHex(addr) }
-    end
+    local ok, res = pcall(writeBytes, addr, bytes)
+    local writeErr = _checkWriteResult(ok, res, addr)
+    if writeErr then return writeErr end
     
     return { success = true, address = toHex(addr), bytes_written = #bytes }
 end
 
 function cmd_write_string(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory writing")
+    if blocked then return blocked end
     local addr = params.address
     local str = params.value or params.string
     local wide = params.wide or false
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-    if not str then return { success = false, error = "No string provided" } end
+    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_ADDRESS" } end
+    if not str then return { success = false, error = "No string provided", error_code = "INVALID_PARAMS" } end
     
-    local ok, err = pcall(writeString, addr, str, wide)
-    
-    if not ok then
-        return { success = false, error = "Write failed: " .. tostring(err), address = toHex(addr) }
-    end
+    local ok, res = pcall(writeString, addr, str, wide)
+    local writeErr = _checkWriteResult(ok, res, addr)
+    if writeErr then return writeErr end
     
     return { success = true, address = toHex(addr), length = #str, wide = wide }
 end
@@ -1161,12 +2087,13 @@ end
 -- ============================================================================
 
 function cmd_disassemble(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
-    local count = params.count or 20
     local count = math.max(1, math.min(params.count or 20, 1000))
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local allInstructions = {}
     local currentAddr = addr
@@ -1196,14 +2123,16 @@ function cmd_disassemble(params)
 end
 
 function cmd_get_instruction_info(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local ok, disasm = pcall(disassemble, addr)
     if not ok or not disasm then
-        return { success = false, error = "Failed to disassemble at " .. toHex(addr) }
+        return { success = false, error_code = "CE_API_ERROR", error = "Failed to disassemble at " .. toHex(addr) }
     end
     local size = getInstructionSize(addr)
     local bytes = readBytes(addr, size or 1, true) or {}
@@ -1223,24 +2152,39 @@ function cmd_get_instruction_info(params)
 end
 
 function cmd_find_function_boundaries(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     local maxSearch = params.max_search or 4096
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local is64 = targetIs64Bit()
 
     local funcStart, prologueType = findFunctionPrologue(addr, maxSearch)
 
-    -- Search forwards for return instruction
+    -- Search forwards along instruction boundaries for return instruction (0xC3 / 0xC2)
     local funcEnd = nil
     if funcStart then
-        for offset = 0, maxSearch do
-            local b = readBytes(funcStart + offset, 1, false)
-            if b == 0xC3 or b == 0xC2 then
-                funcEnd = funcStart + offset
-                break
+        local fwdBuf = readBytes(funcStart, maxSearch + 16, true)
+        if fwdBuf then
+            local cur = funcStart
+            local limitAddr = funcStart + maxSearch
+            while cur <= limitAddr do
+                local idx = (cur - funcStart) + 1
+                local b = fwdBuf[idx]
+                if not b then break end
+                if b == 0xC3 or b == 0xC2 then
+                    funcEnd = cur
+                    break
+                end
+                local instSize = getInstructionSize(cur)
+                if not instSize or instSize <= 0 then
+                    cur = cur + 1
+                else
+                    cur = cur + instSize
+                end
             end
         end
     end
@@ -1261,10 +2205,12 @@ function cmd_find_function_boundaries(params)
 end
 
 function cmd_analyze_function(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local is64 = targetIs64Bit()
 
@@ -1272,7 +2218,7 @@ function cmd_analyze_function(params)
 
     if not funcStart then 
         return { 
-            success = false, 
+            success = false, error_code = "NOT_FOUND",
             error = "Could not find function start",
             arch = is64 and "x64" or "x86",
             query_address = toHex(addr)
@@ -1308,10 +2254,10 @@ function cmd_analyze_function(params)
             end
         end
         
-        -- FF /2 = indirect CALL (CALL r/m32 or CALL r/m64)
+        -- FF /2 = indirect CALL (ModR/M bits 5..3 == 010 -> (b2 & 0x38) == 0x10)
         if b1 == 0xFF then
             local b2 = readBytes(currentAddr + 1, 1, false)
-            if b2 and (b2 >= 0x10 and b2 <= 0x1F) then  -- ModR/M for /2
+            if b2 and ((b2 & 0x38) == 0x10) then
                 local disasm = disassemble(currentAddr)
                 table.insert(calls, {
                     call_site = toHex(currentAddr),
@@ -1340,10 +2286,12 @@ end
 -- ============================================================================
 
 function cmd_find_references(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local targetAddr = params.address
 
     if type(targetAddr) == "string" then targetAddr = getAddressSafe(targetAddr) end
-    if not targetAddr then return { success = false, error = "Invalid address" } end
+    if not targetAddr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local is64 = targetIs64Bit()
     local pattern
@@ -1387,10 +2335,12 @@ function cmd_find_references(params)
 end
 
 function cmd_find_call_references(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local funcAddr = params.address or params.function_address
 
     if type(funcAddr) == "string" then funcAddr = getAddressSafe(funcAddr) end
-    if not funcAddr then return { success = false, error = "Invalid function address" } end
+    if not funcAddr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid function address" } end
 
     -- Collect ALL matching callers to get accurate total for pagination
     local allCallers = {}
@@ -1424,191 +2374,331 @@ end
 -- COMMAND HANDLERS - BREAKPOINTS
 -- ============================================================================
 
--- Clears any hw_bp_slots entry (and its tracking tables) whose address matches
--- addr, so the slot is available for re-use without leaking the old entry.
-local function clearGhostBpSlot(addr)
-    for i = 1, 4 do
-        if serverState.hw_bp_slots[i] and serverState.hw_bp_slots[i].address == addr then
-            local oldId = serverState.hw_bp_slots[i].id
-            serverState.hw_bp_slots[i] = nil
-            if oldId then
-                serverState.breakpoints[oldId] = nil
-                serverState.breakpoint_hits[oldId] = nil
+local function newHitRingBuffer()
+    return { items = {}, head = 1, tail = 0, count = 0 }
+end
+
+local function ringBufferToArray(buf)
+    local out = {}
+    if not buf then return out end
+    if type(buf.items) == "table" and type(buf.head) == "number" and type(buf.tail) == "number" then
+        local n = 0
+        for i = buf.head, buf.tail do
+            local v = buf.items[i]
+            if v ~= nil then
+                n = n + 1
+                out[n] = v
+            end
+        end
+        return out
+    end
+    for i = 1, #buf do out[i] = buf[i] end
+    return out
+end
+
+local function arrayToHitRingBuffer(arr)
+    local items = {}
+    local n = #arr
+    for i = 1, n do items[i] = arr[i] end
+    return { items = items, head = 1, tail = n, count = n }
+end
+
+local function appendBreakpointHit(bpId, hitData, maxHits)
+    local buf = serverState.breakpoint_hits[bpId]
+    if not buf or type(buf.items) ~= "table" then
+        buf = newHitRingBuffer()
+        serverState.breakpoint_hits[bpId] = buf
+    end
+    if buf.count >= maxHits then
+        buf.items[buf.head] = nil
+        buf.head = buf.head + 1
+        buf.count = buf.count - 1
+        serverState.breakpoint_dropped[bpId] = (serverState.breakpoint_dropped[bpId] or 0) + 1
+    end
+    buf.tail = buf.tail + 1
+    buf.items[buf.tail] = hitData
+    buf.count = buf.count + 1
+end
+
+local function readValueBySize(addr, size, is64)
+    if size == 1 then
+        local b = readBytes(addr, 1, true)
+        return b and b[1] or nil
+    elseif size == 2 then
+        return readSmallInteger(addr)
+    elseif size == 4 then
+        return readInteger(addr)
+    elseif size == 8 then
+        return readQword(addr)
+    end
+    return is64 and readQword(addr) or readInteger(addr)
+end
+
+-- >>> BEGIN UNIT-25 Leases shared by manual and one-shot debugging <<<
+function ops.lease(p,addr,size)
+    local ttl=ops.default(p.timeout_ms,60000)
+    if not ops.int(ttl,1000,600000) then return nil,ops.invalid("timeout_ms must be 1000..600000") end
+    if not serverState.timerReady then return nil,ops.failure("CE_API_UNAVAILABLE","Expiry timer unavailable") end
+    if not addr or addr>math.maxinteger-(size-1) then return nil,ops.failure("INVALID_ADDRESS","Invalid debug range") end
+    for _,map in ipairs({serverState.breakpoints,serverState.active_watches}) do
+        for _,other in pairs(map) do
+            if addr<=other.address+(other.size-1) and other.address<=addr+(size-1) then
+                return nil,ops.failure("BRIDGE_BUSY","Range already watched")
             end
         end
     end
+    return {owner=ops.target(),token=ops.id(),started=getTickCount(),timeout_ms=ttl,address=addr,size=size}
+end
+
+function ops.nativeList()
+    local ok,list=pcall(debug_getBreakpointList)
+    if ok and type(list)=="table" then return list end
+end
+
+function ops.release(r)
+    if r.released then return true end
+    local ok,why=pcall(function()
+        if r.watch then
+            assert(dbvm_watch_disable(r.id)~=false,"DBVM disable failed")
+            serverState.active_watches[r.key]=nil
+        else
+            assert(ops.matches(r.owner),"Breakpoint target changed")
+            if r.nativeId and type(debug_removeBreakpointByID)=="function" then
+                assert(debug_removeBreakpointByID(r.nativeId)~=false,"Breakpoint removal failed")
+            else
+                local list=assert(ops.nativeList(),"Cannot verify ownership")
+                local matches=0
+                for _,a in pairs(list) do
+                    if a==r.address then matches=matches+1 end
+                end
+                assert(matches<=1,"Ambiguous address ownership")
+                if matches==1 then
+                    assert(debug_removeBreakpoint(r.address)~=false,"Breakpoint removal failed")
+                    for _,a in pairs(assert(ops.nativeList())) do assert(a~=r.address,"Breakpoint still present") end
+                end
+            end
+            local id=r.id
+            if r.slot then serverState.hw_bp_slots[r.slot]=nil end
+            serverState.breakpoints[id]=nil
+            serverState.breakpoint_hits[id]=nil
+            serverState.breakpoint_dropped[id]=nil
+        end
+    end)
+    if not ok then
+        r.failures=(r.failures or 0)+1
+        r.failure=tostring(why)
+        log("Resource release failed: "..r.failure)
+        return false,r.failure
+    end
+    r.released=true
+    return true
+end
+
+function ops.releaseAll()
+    for _,map in ipairs({serverState.breakpoints,serverState.active_watches}) do
+        for _,r in pairs(map) do ops.release(r) end
+    end
+end
+
+function ops.expire()
+    for _,map in ipairs({serverState.breakpoints,serverState.active_watches}) do
+        for _,r in pairs(map) do
+            if not r.private and (r.failures or 0)<2 and
+                (r.failure or r.callbackError or not ops.matches(r.owner) or ops.elapsed(r.started)>=r.timeout_ms) then
+                ops.release(r)
+            end
+        end
+    end
+end
+
+function ops.breakpoint(p,kind)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    local a=ops.address(p.address)
+    local tid=kind=="thread_bp" and p.thread_id or nil
+    if kind=="thread_bp" and not ops.int(tid,1,0xFFFFFFFF) then return ops.invalid("Invalid thread_id") end
+    local size=kind=="execute" and 1 or p.size or (tid and 1 or 4)
+    if size~=1 and size~=2 and size~=4 and size~=8 then return ops.invalid("Invalid breakpoint size") end
+    local access=kind=="execute" and "execute" or (tid and (p.trigger or "execute") or (p.access_type or "w"))
+    local trigger=({execute=bptExecute,write=bptWrite,read=bptAccess,access=bptAccess,w=bptWrite,r=bptAccess,rw=bptAccess})[access]
+    if not trigger or (kind=="data" and access~="w" and access~="r" and access~="rw") then
+        return ops.invalid("Invalid breakpoint access")
+    end
+    if a and trigger~=bptExecute and (a%size~=0 or (size==8 and not targetIs64Bit())) then
+        return ops.invalid("Unsupported or unaligned breakpoint size")
+    end
+    local r,why=ops.lease(p,a,size)
+    if not r then return why end
+    local list=ops.nativeList()
+    -- Before the first manual breakpoint, CE can have no debugger object
+    -- and return nil instead of an empty breakpoint list.
+    if not list and type(debug_getBreakpointList)=="function" and not next(serverState.breakpoints) then
+        local queried,active=pcall(debug_isDebugging)
+        if queried and active==false then list={} end
+    end
+    if not list then return ops.failure("CE_API_UNAVAILABLE","Cannot verify existing breakpoints") end
+    for _,other in pairs(list) do
+        -- CE lists addresses without lengths. Exclude possible overlaps with up to 8 bytes.
+        if type(other)~="number" or (other>=a-7 and other<=a+(size-1)) then
+            return ops.failure("BRIDGE_BUSY","Possible native breakpoint overlap")
+        end
+    end
+    local id=tid and ("thread_"..tid.."_"..toHex(a)) or p.id or tostring(a)
+    if not ops.text(id) then return ops.invalid("Invalid breakpoint id") end
+    local base,suffix=id,2
+    while serverState.breakpoints[id] do id=base.."_"..suffix; suffix=suffix+1 end
+    for slot=1,4 do
+        if not serverState.hw_bp_slots[slot] then r.slot=slot; break end
+    end
+    if not r.slot then return ops.failure("OUT_OF_RESOURCES","No free hardware slot") end
+    r.id,r.type,r.thread_id=id,kind,tid
+    r.max_hits=math.max(1,math.min(tonumber(p.max_hits) or 1000,100000))
+    local function onHit()
+        local captured,reason=pcall(function()
+            if serverState.breakpoints[id]~=r or not ops.matches(r.owner) then return end
+            local hit={id=id,address=toHex(a),timestamp=os.time()}
+            if kind=="data" then
+                local arch=getArchInfo()
+                hit.type,hit.breakpoint_type="data_"..access,"hardware_data"
+                hit.arch=arch.is64bit and "x64" or "x86"
+                hit.value=readValueBySize(a,size,arch.is64bit)
+                hit.instruction_address=arch.instPtr and toHex(arch.instPtr)
+                hit.instruction=arch.instPtr and disassemble(arch.instPtr) or "???"
+            elseif tid then
+                hit.handle,hit.thread_id=id,tid
+            else
+                hit.breakpoint_type="hardware_execute"
+                if p.capture_stack then hit.stack=captureStack(p.stack_depth or 16) end
+            end
+            if kind~="execute" or p.capture_registers~=false then hit.registers=captureRegisters() end
+            appendBreakpointHit(id,hit,r.max_hits)
+        end)
+        if not captured then r.callbackError=tostring(reason) end
+        debug_continueFromBreakpoint(co_run)
+        return 1
+    end
+    local installed,accepted,nativeId
+    if tid then
+        installed,accepted,nativeId=pcall(debug_setBreakpointForThread,tid,a,size,trigger,bpmDebugRegister,onHit)
+    else
+        installed,accepted,nativeId=pcall(debug_setBreakpoint,a,size,trigger,bpmDebugRegister,onHit)
+    end
+    local verified=false
+    for _,v in pairs(ops.nativeList() or {}) do if v==a then verified=true end end
+    -- CE 7.7 returns a debugger-scoped ID record. Pass the original
+    -- record back intact. Older bindings may only support addresses.
+    if type(nativeId)=="number" or (type(nativeId)=="table" and nativeId.PID==r.owner.pid
+        and type(nativeId.ID)=="number" and type(nativeId.DTID)=="number") then
+        r.nativeId=nativeId
+    end
+    if not installed or accepted==false or (not verified and accepted~=true) then
+        if verified then
+            serverState.breakpoints[id]=r
+            ops.release(r)
+        end
+        return ops.failure("CE_API_ERROR","Native breakpoint installation failed")
+    end
+    serverState.hw_bp_slots[r.slot]=r
+    serverState.breakpoints[id]=r
+    serverState.breakpoint_hits[id]=newHitRingBuffer()
+    serverState.breakpoint_dropped[id]=0
+    local reply={success=true,id=id,address=toHex(a),slot=r.slot,max_hits=r.max_hits,
+        timeout_ms=r.timeout_ms,method="hardware_debug_register",size=size}
+    if tid then
+        reply.bp_handle,reply.trigger,reply.thread_id=id,access,tid
+    elseif kind=="data" then
+        reply.access_type=access
+        reply.effective_access_type=access=="w" and "w" or "rw"
+        if access=="r" then reply.note="Hardware reads also include writes" end
+    end
+    return reply
 end
 
 function cmd_set_breakpoint(params)
-    local addr = params.address
-    local bpId = params.id
-    local captureRegs = params.capture_registers ~= false
-    local captureStackFlag = params.capture_stack or false
-    local stackDepth = params.stack_depth or 16
-    
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-
-    bpId = bpId or tostring(addr)
-    -- Avoid collision if an existing breakpoint has the same ID
-    if serverState.breakpoints[bpId] then
-        local suffix = 2
-        while serverState.breakpoints[bpId .. "_" .. suffix] do suffix = suffix + 1 end
-        bpId = bpId .. "_" .. suffix
-    end
-
-    clearGhostBpSlot(addr)
-
-    -- Find free hardware slot (max 4 debug registers)
-    local slot = nil
-    for i = 1, 4 do
-        if not serverState.hw_bp_slots[i] then
-            slot = i
-            break
-        end
-    end
-
-    if not slot then
-        return { success = false, error = "No free hardware breakpoint slots (max 4 debug registers)" }
-    end
-
-    -- Remove existing breakpoint at this address
-    pcall(function() debug_removeBreakpoint(addr) end)
-
-    serverState.breakpoint_hits[bpId] = {}
-    
-    -- CRITICAL: Use bpmDebugRegister for hardware breakpoints (anti-cheat safe)
-    -- Signature: debug_setBreakpoint(address, size, trigger, breakpointmethod, function)
-    debug_setBreakpoint(addr, 1, bptExecute, bpmDebugRegister, function()
-        local hitData = {
-            id = bpId,
-            address = toHex(addr),
-            timestamp = os.time(),
-            breakpoint_type = "hardware_execute"
-        }
-        
-        if captureRegs then
-            hitData.registers = captureRegisters()
-        end
-        
-        if captureStackFlag then
-            hitData.stack = captureStack(stackDepth)
-        end
-        
-        table.insert(serverState.breakpoint_hits[bpId], hitData)
-        debug_continueFromBreakpoint(co_run)
-        return 1
-    end)
-    
-    serverState.hw_bp_slots[slot] = { id = bpId, address = addr }
-    serverState.breakpoints[bpId] = { address = addr, slot = slot, type = "execute" }
-    return { success = true, id = bpId, address = toHex(addr), slot = slot, method = "hardware_debug_register" }
+    return ops.breakpoint(params,"execute")
 end
 
 function cmd_set_data_breakpoint(params)
-    local addr = params.address
-    local bpId = params.id
-    local accessType = params.access_type or "w"  -- r, w, rw
-    local size = params.size or 4
-    
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-
-    bpId = bpId or tostring(addr)
-    -- Avoid collision if an existing breakpoint has the same ID
-    if serverState.breakpoints[bpId] then
-        local suffix = 2
-        while serverState.breakpoints[bpId .. "_" .. suffix] do suffix = suffix + 1 end
-        bpId = bpId .. "_" .. suffix
-    end
-
-    clearGhostBpSlot(addr)
-
-    -- Find free hardware slot (max 4 debug registers)
-    local slot = nil
-    for i = 1, 4 do
-        if not serverState.hw_bp_slots[i] then
-            slot = i
-            break
-        end
-    end
-
-    if not slot then
-        return { success = false, error = "No free hardware breakpoint slots (max 4 debug registers)" }
-    end
-
-    local bpType = bptWrite
-    if accessType == "r" then bpType = bptAccess
-    elseif accessType == "rw" then bpType = bptAccess end
-    
-    serverState.breakpoint_hits[bpId] = {}
-    
-    -- CRITICAL: Use bpmDebugRegister for hardware breakpoints (anti-cheat safe)
-    -- Signature: debug_setBreakpoint(address, size, trigger, breakpointmethod, function)
-    debug_setBreakpoint(addr, size, bpType, bpmDebugRegister, function()
-        local arch = getArchInfo()
-        local instPtr = arch.instPtr
-        local hitData = {
-            id = bpId,
-            type = "data_" .. accessType,
-            address = toHex(addr),
-            timestamp = os.time(),
-            breakpoint_type = "hardware_data",
-            value = arch.is64bit and readQword(addr) or readInteger(addr),
-            registers = captureRegisters(),
-            instruction = instPtr and disassemble(instPtr) or "???",
-            arch = arch.is64bit and "x64" or "x86"
-        }
-        
-        table.insert(serverState.breakpoint_hits[bpId], hitData)
-        debug_continueFromBreakpoint(co_run)
-        return 1
-    end)
-    
-    serverState.hw_bp_slots[slot] = { id = bpId, address = addr }
-    serverState.breakpoints[bpId] = { address = addr, slot = slot, type = "data" }
-    
-    return { success = true, id = bpId, address = toHex(addr), slot = slot, access_type = accessType, method = "hardware_debug_register" }
+    return ops.breakpoint(params,"data")
 end
 
 function cmd_remove_breakpoint(params)
-    local bpId = params.id
-    
-    if bpId and serverState.breakpoints[bpId] then
-        local bp = serverState.breakpoints[bpId]
-        pcall(function() debug_removeBreakpoint(bp.address) end)
-        
-        if bp.slot then
-            serverState.hw_bp_slots[bp.slot] = nil
-        end
-        
-        serverState.breakpoints[bpId] = nil
-        return { success = true, id = bpId }
-    end
-    
-    return { success = false, error = "Breakpoint not found: " .. tostring(bpId) }
+    local r=serverState.breakpoints[params.id]
+    if not r then return ops.failure("NOT_FOUND","No owned breakpoint") end
+    local ok,err=ops.release(r)
+    if not ok then return ops.failure("CE_API_ERROR",err) end
+    return {success=true,id=params.id}
 end
+-- <<< END UNIT-25 >>>
 
 function cmd_get_breakpoint_hits(params)
     local bpId = params.id
-    local clear = params.clear ~= false
+    -- Default clear to false (matching Python MCP signature) so pagination never discards unread hits
+    local clear = params.clear == true
+    local dropped = 0
 
-    local hits
     if bpId then
-        hits = serverState.breakpoint_hits[bpId] or {}
-        if clear then serverState.breakpoint_hits[bpId] = {} end
-    else
-        hits = {}
-        for id, hitsForBp in pairs(serverState.breakpoint_hits) do
-            for _, hit in ipairs(hitsForBp) do
-                hits[#hits + 1] = hit
+        if not serverState.breakpoints[bpId] then return ops.failure("NOT_FOUND","No owned breakpoint") end
+        local allHits = ringBufferToArray(serverState.breakpoint_hits[bpId])
+        dropped = serverState.breakpoint_dropped[bpId] or 0
+        local limit, offset, page, total = paginate(params, allHits, 100)
+        if clear and #page > 0 then
+            if offset == 0 and #page == total then
+                serverState.breakpoint_hits[bpId] = newHitRingBuffer()
+                serverState.breakpoint_dropped[bpId] = 0
+            else
+                -- Remove only the returned slice so unreturned pages are preserved
+                local remaining = {}
+                local startDrop = offset + 1
+                local endDrop = offset + #page
+                for i = 1, #allHits do
+                    if i < startDrop or i > endDrop then
+                        remaining[#remaining + 1] = allHits[i]
+                    end
+                end
+                serverState.breakpoint_hits[bpId] = arrayToHitRingBuffer(remaining)
             end
         end
-        if clear then serverState.breakpoint_hits = {} end
+        return { success = true, total = total, offset = offset, limit = limit, returned = #page, dropped_hits = dropped, hits = page }
+    else
+        local combined = {}
+        local refs = {}
+        for id, hitsForBp in pairs(serverState.breakpoint_hits) do
+            dropped = dropped + (serverState.breakpoint_dropped[id] or 0)
+            local arr = ringBufferToArray(hitsForBp)
+            for idx, hit in ipairs(arr) do
+                combined[#combined + 1] = hit
+                refs[#refs + 1] = { id = id, idx = idx }
+            end
+        end
+        local limit, offset, page, total = paginate(params, combined, 100)
+        if clear and #page > 0 then
+            if offset == 0 and #page == total then
+                serverState.breakpoint_hits = {}
+                serverState.breakpoint_dropped = {}
+            else
+                local toRemove = {}
+                for i = offset + 1, offset + #page do
+                    local ref = refs[i]
+                    if ref then
+                        toRemove[ref.id] = toRemove[ref.id] or {}
+                        toRemove[ref.id][ref.idx] = true
+                    end
+                end
+                for id, idxSet in pairs(toRemove) do
+                    local old = ringBufferToArray(serverState.breakpoint_hits[id])
+                    local remaining = {}
+                    for idx, hit in ipairs(old) do
+                        if not idxSet[idx] then
+                            remaining[#remaining + 1] = hit
+                        end
+                    end
+                    serverState.breakpoint_hits[id] = arrayToHitRingBuffer(remaining)
+                end
+            end
+        end
+        return { success = true, total = total, offset = offset, limit = limit, returned = #page, dropped_hits = dropped, hits = page }
     end
-
-    local limit, offset, page, total = paginate(params, hits, 100)
-    return { success = true, total = total, offset = offset, limit = limit, returned = #page, hits = page }
 end
 
 function cmd_list_breakpoints(params)
@@ -1618,37 +2708,43 @@ function cmd_list_breakpoints(params)
             id = id,
             address = toHex(bp.address),
             type = bp.type or "execution",
-            slot = bp.slot
+            slot = bp.slot,
+            release_error = bp.failure
         })
     end
     return { success = true, count = #list, breakpoints = list }
 end
 
 function cmd_clear_all_breakpoints(params)
-    local count = 0
-    for id, bp in pairs(serverState.breakpoints) do
-        pcall(function() debug_removeBreakpoint(bp.address) end)
-        count = count + 1
+    local count,err=0,nil
+    for _,bp in pairs(serverState.breakpoints) do
+        local ok,why=ops.release(bp)
+        if ok then count=count+1 else err=why end
     end
-    serverState.breakpoints = {}
-    serverState.breakpoint_hits = {}
-    serverState.hw_bp_slots = {}
-    return { success = true, removed = count }
+    if err then return ops.failure("CE_API_ERROR",err) end
+    return {success=true,removed=count}
 end
 
 -- ============================================================================
 -- COMMAND HANDLERS - LUA EVALUATION
 -- ============================================================================
 
+local function _compileLuaChunk(code, chunkName)
+    local env = BRIDGE_SECURITY.allow_shell and _G or makeRestrictedLuaEnv()
+    return load(code, chunkName, "t", env)
+end
+
 function cmd_evaluate_lua(params)
+    local blocked = _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Lua execution")
+    if blocked then return blocked end
     local code = params.code
-    if not code then return { success = false, error = "No code provided" } end
+    if not code then return { success = false, error_code = "INVALID_PARAMS", error = "No code provided" } end
     
-    local fn, err = load(code, "mcp_evaluate_lua", "t")
-    if not fn then return { success = false, error = "Compile error: " .. tostring(err) } end
+    local fn, err = _compileLuaChunk(code, "mcp_evaluate_lua")
+    if not fn then return { success = false, error_code = "INVALID_PARAMS", error = "Compile error: " .. tostring(err) } end
     
     local ok, result = pcall(fn)
-    if not ok then return { success = false, error = "Runtime error: " .. tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = "Runtime error: " .. tostring(result) } end
     
     return { success = true, result = tostring(result) }
 end
@@ -1663,22 +2759,29 @@ end
 local _unit22_thread_counter = 0
 
 function cmd_create_thread(params)
+    local blocked = _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Lua thread execution")
+    if blocked then return blocked end
     -- SECURITY WARNING: This tool executes arbitrary Lua code inside CE's process.
     -- It carries the same risk as evaluate_lua. Only use with trusted code.
     local code = params.code
     local arg  = params.arg or ""
-    if not code then return { success = false, error = "No code provided" } end
+    if not code then return { success = false, error_code = "INVALID_PARAMS", error = "No code provided" } end
 
-    local ok, err = pcall(function()
-        createThread(function(thread, a)
-            local f, ferr = loadstring(code)
-            if not f then error("Compile error: " .. tostring(ferr)) end
-            return f(thread, a)
+    local fn, ferr = _compileLuaChunk(code, "mcp_create_thread")
+    if not fn then return { success = false, error_code = "INVALID_PARAMS", error = "Compile error: " .. tostring(ferr) } end
+
+    local ok, threadObj = pcall(function()
+        return createThread(function(thread, a)
+            return fn(thread, a)
         end, arg)
     end)
 
     if not ok then
-        return { success = false, error = "createThread failed: " .. tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = "createThread failed: " .. tostring(threadObj) }
+    end
+    if threadObj then
+        serverState.lua_threads = serverState.lua_threads or {}
+        serverState.lua_threads[#serverState.lua_threads + 1] = threadObj
     end
     _unit22_thread_counter = _unit22_thread_counter + 1
     return { success = true, thread_id = _unit22_thread_counter }
@@ -1686,44 +2789,49 @@ end
 
 function cmd_get_global_variable(params)
     local name = params.name
-    if not name then return { success = false, error = "No variable name provided" } end
+    if not name then return { success = false, error_code = "INVALID_PARAMS", error = "No variable name provided" } end
 
     local ok, value = pcall(getGlobalVariable, name)
     if not ok then
-        return { success = false, error = "getGlobalVariable failed: " .. tostring(value) }
+        return { success = false, error_code = "CE_API_ERROR", error = "getGlobalVariable failed: " .. tostring(value) }
     end
     return { success = true, value = tostring(value) }
 end
 
 function cmd_set_global_variable(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Setting CE global variables")
+    if blocked then return blocked end
     local name  = params.name
     local value = params.value
-    if not name  then return { success = false, error = "No variable name provided"  } end
-    if value == nil then return { success = false, error = "No value provided" } end
+    if not name  then return { success = false, error_code = "INVALID_PARAMS", error = "No variable name provided"  } end
+    if value == nil then return { success = false, error_code = "INVALID_PARAMS", error = "No value provided" } end
 
     local ok, err = pcall(setGlobalVariable, name, value)
     if not ok then
-        return { success = false, error = "setGlobalVariable failed: " .. tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = "setGlobalVariable failed: " .. tostring(err) }
     end
     return { success = true }
 end
 
 function cmd_queue_to_main_thread(params)
+    local blocked = _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Queued Lua execution")
+    if blocked then return blocked end
     -- SECURITY WARNING: This tool executes arbitrary Lua code inside CE's process
     -- on the main thread. It carries the same risk as evaluate_lua.
     local code = params.code
-    if not code then return { success = false, error = "No code provided" } end
+    if not code then return { success = false, error_code = "INVALID_PARAMS", error = "No code provided" } end
+
+    local fn, ferr = _compileLuaChunk(code, "mcp_queue_to_main_thread")
+    if not fn then return { success = false, error_code = "INVALID_PARAMS", error = "Compile error: " .. tostring(ferr) } end
 
     local ok, err = pcall(function()
         queue(function()
-            local f, ferr = loadstring(code)
-            if not f then error("Compile error: " .. tostring(ferr)) end
-            f()
+            fn()
         end)
     end)
 
     if not ok then
-        return { success = false, error = "queue failed: " .. tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = "queue failed: " .. tostring(err) }
     end
     return { success = true }
 end
@@ -1731,7 +2839,7 @@ end
 function cmd_check_synchronize(params)
     local ok, err = pcall(checkSynchronize)
     if not ok then
-        return { success = false, error = "checkSynchronize failed: " .. tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = "checkSynchronize failed: " .. tostring(err) }
     end
     return { success = true }
 end
@@ -1739,7 +2847,7 @@ end
 function cmd_in_main_thread(params)
     local ok, result = pcall(inMainThread)
     if not ok then
-        return { success = false, error = "inMainThread failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "inMainThread failed: " .. tostring(result) }
     end
     return { success = true, is_main_thread = result == true }
 end
@@ -1813,29 +2921,61 @@ end
 -- ============================================================================
 
 function cmd_ping(params)
-    return {
+    ops.refreshTarget()
+    local attached = (getOpenedProcessID() or 0) > 0
+    local ok, dbvm = pcall(dbvm_initialized)
+    local driverOk, driver = pcall(dbk_initialized)
+    local archOk, arch = pcall(function() if attached then return targetIs64Bit() end end)
+    local reply = {
+        active_breakpoints = ops.count(serverState.breakpoints),
+        active_dbvm_watches = ops.count(serverState.active_watches),
+        process_name = attached and ops.text(process) and process or nil,
+        scan_id = serverState.latest and serverState.latest.token,
+        last_scan_count = serverState.scanCount,
         success = true,
         version = VERSION,
         timestamp = os.time(),
         process_id = getOpenedProcessID() or 0,
-        message = "CE MCP Bridge v" .. VERSION .. " alive"
+        message = "CE MCP Bridge v" .. VERSION .. " alive",
+        security_policy = {
+            profile = BRIDGE_SECURITY.profile,
+            allow_memory_write = BRIDGE_SECURITY.allow_memory_write,
+            allow_shell = BRIDGE_SECURITY.allow_shell,
+            allow_lua_exec = BRIDGE_SECURITY.allow_lua_exec,
+            allow_injection = BRIDGE_SECURITY.allow_injection,
+            allow_fs_write = BRIDGE_SECURITY.allow_fs_write,
+            allow_table_modify = BRIDGE_SECURITY.allow_table_modify,
+            allow_gui_input = BRIDGE_SECURITY.allow_gui_input,
+            allow_kernel = BRIDGE_SECURITY.allow_kernel,
+        }
     }
+    -- Expose only the safety checkbox needed by the disposable live suite.
+    local checked, query = pcall(function()
+        return getSettingsForm().findComponentByName("cbKernelQueryMemoryRegion").Checked
+    end)
+    if checked and type(query) == "boolean" then reply.query_memory_region_routines = query end
+    if driverOk and type(driver) == "boolean" then reply.dbk_loaded = driver end
+    if ok and type(dbvm) == "boolean" then reply.dbvm_loaded = dbvm end
+    if archOk and type(arch) == "boolean" then reply.is_64bit = arch end
+    return reply
 end
 
 function cmd_search_string(params)
+    local ok, err = requireProcess()
+    if not ok then return err end
     local searchStr = params.string or params.pattern
     local wide = params.wide or false
     local limit = params.limit or 100
     
-    if not searchStr then return { success = false, error = "No search string" } end
+    if type(searchStr) ~= "string" or searchStr == "" then return ops.invalid("No search string") end
     
-    -- Convert string to AOB pattern
-    local pattern = ""
+    -- Convert string to AOB pattern (O(n) table.concat)
+    local parts = {}
     for i = 1, #searchStr do
-        if i > 1 then pattern = pattern .. " " end
-        pattern = pattern .. string.format("%02X", searchStr:byte(i))
-        if wide then pattern = pattern .. " 00" end
+        parts[#parts + 1] = string.format("%02X", searchStr:byte(i))
+        if wide then parts[#parts + 1] = "00" end
     end
+    local pattern = table.concat(parts, " ")
     
     local results = AOBScan(pattern)
     if not results then return { success = true, count = 0, addresses = {} } end
@@ -1860,16 +3000,18 @@ end
 
 -- Dissect Structure: Uses CE's Structure.autoGuess to map memory into typed fields
 function cmd_dissect_structure(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local address = params.address
     local size = params.size or 256
     
     if type(address) == "string" then address = getAddressSafe(address) end
-    if not address then return { success = false, error = "Invalid address" } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     -- Create a temporary structure and use autoGuess
     local ok, struct = pcall(createStructure, "MCP_TempStruct")
     if not ok or not struct then
-        return { success = false, error = "Failed to create structure" }
+        return { success = false, error_code = "CE_API_ERROR", error = "Failed to create structure" }
     end
     
     -- Use the Structure class autoGuess method
@@ -1896,8 +3038,9 @@ function cmd_dissect_structure(params)
         end
     end
     
-    -- Cleanup - don't add to global list
+    -- Cleanup - remove from global list and destroy native TStructure to avoid leaks
     pcall(function() struct:removeFromGlobalStructureList() end)
+    pcall(function() struct.destroy() end)
     
     return {
         success = true,
@@ -1926,10 +3069,14 @@ end
 
 -- AutoAssemble: Execute an AutoAssembler script
 function cmd_auto_assemble(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "AutoAssembler execution")
+    if blocked then return blocked end
     local script = params.script or params.code
-    local disable = params.disable or false
-    
-    if not script then return { success = false, error = "No script provided" } end
+    if not script then return { success = false, error = "No script provided", error_code = "INVALID_PARAMS" } end
+
+    -- Block embedded {$lua} / {$luacode} / LuaCall sections unless allow_lua_exec is enabled
+    local luaBlocked = _checkEmbeddedLuaSecurity(script)
+    if luaBlocked then return luaBlocked end
     
     local success, disableInfo = autoAssemble(script)
     
@@ -1940,7 +3087,7 @@ function cmd_auto_assemble(params)
         }
         -- If disable info is returned, include symbol addresses
         if disableInfo and disableInfo.symbols then
-            result.symbols = {}
+            result.symbols = asJsonObject({})
             for name, addr in pairs(disableInfo.symbols) do
                 result.symbols[name] = toHex(addr)
             end
@@ -1949,7 +3096,8 @@ function cmd_auto_assemble(params)
     else
         return {
             success = false,
-            error = "AutoAssemble failed: " .. tostring(disableInfo)
+            error = "AutoAssemble failed: " .. tostring(disableInfo),
+            error_code = "INTERNAL_ERROR"
         }
     end
 end
@@ -1958,23 +3106,28 @@ end
 function cmd_enum_memory_regions_full(params)
     local ok, regions = pcall(enumMemoryRegions)
     if not ok or not regions then
-        return { success = false, error = "enumMemoryRegions failed" }
+        return { success = false, error = "enumMemoryRegions failed", error_code = "CE_API_UNAVAILABLE" }
     end
 
     local allRegions = {}
     for i, r in ipairs(regions) do
         local prot = r.Protect or 0
         local state = r.State or 0
+        local baseProt = prot & 0xFF
         local protStr
-        if     prot == 0x10 then protStr = "X"
-        elseif prot == 0x20 then protStr = "RX"
-        elseif prot == 0x40 then protStr = "RWX"
-        elseif prot == 0x80 then protStr = "WX"
-        elseif prot == 0x02 then protStr = "R"
-        elseif prot == 0x04 then protStr = "RW"
-        elseif prot == 0x08 then protStr = "W"
-        else                     protStr = string.format("0x%X", prot)
+        if     baseProt == 0x01 then protStr = "NOACCESS"
+        elseif baseProt == 0x02 then protStr = "R"
+        elseif baseProt == 0x04 then protStr = "RW"
+        elseif baseProt == 0x08 then protStr = "WC"
+        elseif baseProt == 0x10 then protStr = "X"
+        elseif baseProt == 0x20 then protStr = "RX"
+        elseif baseProt == 0x40 then protStr = "RWX"
+        elseif baseProt == 0x80 then protStr = "XWC"
+        else                         protStr = string.format("0x%X", baseProt)
         end
+        if (prot & 0x100) ~= 0 then protStr = protStr .. "+GUARD" end
+        if (prot & 0x200) ~= 0 then protStr = protStr .. "+NOCACHE" end
+        if (prot & 0x400) ~= 0 then protStr = protStr .. "+WRITECOMBINE" end
 
         allRegions[#allRegions + 1] = {
             base             = toHex(r.BaseAddress or 0),
@@ -1996,10 +3149,12 @@ end
 
 -- Read Pointer Chain: Follow a chain of pointers to resolve dynamic addresses
 function cmd_read_pointer_chain(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local offsets = params.offsets or {}
     local r = resolveChain(params.base, offsets)
     if not r.ok then
-        return { success = false, error = r.error, partial_chain = r.chain, failed_at_address = r.failed_at }
+        return { success = false, error_code = "INVALID_ADDRESS", error = r.error, partial_chain = r.chain, failed_at_address = r.failed_at }
     end
     return {
         success = true,
@@ -2016,7 +3171,7 @@ function cmd_get_rtti_classname(params)
     local address = params.address
     
     if type(address) == "string" then address = getAddressSafe(address) end
-    if not address then return { success = false, error = "Invalid address" } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local className = getRTTIClassName(address)
     
@@ -2040,13 +3195,15 @@ end
 
 -- Get Address Info: Converts raw address to symbolic name (module+offset)
 function cmd_get_address_info(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local address = params.address
     local includeModules = params.include_modules ~= false  -- default true
     local includeSymbols = params.include_symbols ~= false  -- default true
     local includeSections = params.include_sections or false  -- default false
     
     if type(address) == "string" then address = getAddressSafe(address) end
-    if not address then return { success = false, error = "Invalid address" } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local symbolicName = getNameFromAddress(address, includeModules, includeSymbols, includeSections)
     
@@ -2056,7 +3213,7 @@ function cmd_get_address_info(params)
     if okInMod and inModResult then
         isInModule = true
     elseif symbolicName and symbolicName:match("%+") then
-        -- symbolicName contains "+" like "L2.exe+1000" which means it's in a module
+        -- symbolicName contains "+" like "game.exe+1000" which means it's in a module
         isInModule = true
     end
     
@@ -2080,11 +3237,13 @@ end
 
 -- Checksum Memory: Calculate MD5 hash of a memory region
 function cmd_checksum_memory(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local address = params.address
     local size = params.size or 256
     
     if type(address) == "string" then address = getAddressSafe(address) end
-    if not address then return { success = false, error = "Invalid address" } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     local ok, hash = pcall(md5memory, address, size)
     
@@ -2097,7 +3256,7 @@ function cmd_checksum_memory(params)
         }
     else
         return {
-            success = false,
+            success = false, error_code = "CE_API_ERROR",
             address = toHex(address),
             size = size,
             error = "Failed to calculate MD5: " .. tostring(hash)
@@ -2107,9 +3266,11 @@ end
 
 -- Generate Signature: Creates a unique AOB pattern for an address (for re-acquisition)
 function cmd_generate_signature(params)
+    local attached, problem = requireProcess()
+    if not attached then return problem end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     -- getUniqueAOB(address) returns: AOBString, Offset
     -- It scans for a unique byte pattern that identifies this location
@@ -2117,7 +3278,7 @@ function cmd_generate_signature(params)
     
     if not ok then
         return {
-            success = false,
+            success = false, error_code = "CE_API_ERROR",
             address = toHex(addr),
             error = "getUniqueAOB failed: " .. tostring(signature)
         }
@@ -2125,7 +3286,7 @@ function cmd_generate_signature(params)
     
     if not signature or signature == "" then
         return {
-            success = false,
+            success = false, error_code = "NOT_FOUND",
             address = toHex(addr),
             error = "Could not generate unique signature - pattern not unique enough"
         }
@@ -2160,14 +3321,14 @@ end
 function cmd_get_physical_address(params)
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     
     -- Check if DBK (kernel driver) is available
     local ok, phys = pcall(dbk_getPhysicalAddress, addr)
     
     if not ok then
         return {
-            success = false,
+            success = false, error_code = "DBK_NOT_LOADED",
             virtual_address = toHex(addr),
             error = "DBK driver not loaded. Run dbk_initialize() first or load it via CE settings."
         }
@@ -2175,7 +3336,7 @@ function cmd_get_physical_address(params)
     
     if not phys or phys == 0 then
         return {
-            success = false,
+            success = false, error_code = "INVALID_ADDRESS",
             virtual_address = toHex(addr),
             error = "Could not resolve physical address. Page may not be present in RAM."
         }
@@ -2189,253 +3350,201 @@ function cmd_get_physical_address(params)
     }
 end
 
+-- Format one DBVM watch log entry into a consistent schema compatible with analyze_pointer_access.
+local function formatDbvmLogEntry(i, entry)
+    local ip=entry.RIP or entry.EIP
+    local instAddr = ip and toHex(ip) or nil
+    local instStr = "???"
+    if ip then
+        local okDis, dis = pcall(disassemble, ip)
+        if okDis and dis then instStr = dis end
+    end
+    local regs = {
+        RAX = entry.RAX and toHex(entry.RAX) or nil,
+        RBX = entry.RBX and toHex(entry.RBX) or nil,
+        RCX = entry.RCX and toHex(entry.RCX) or nil,
+        RDX = entry.RDX and toHex(entry.RDX) or nil,
+        RSI = entry.RSI and toHex(entry.RSI) or nil,
+        RDI = entry.RDI and toHex(entry.RDI) or nil,
+        RBP = entry.RBP and toHex(entry.RBP) or nil,
+        RSP = entry.RSP and toHex(entry.RSP) or nil,
+        RIP = entry.RIP and toHex(entry.RIP) or nil,
+        R8  = entry.R8  and toHex(entry.R8)  or nil,
+        R9  = entry.R9  and toHex(entry.R9)  or nil,
+        R10 = entry.R10 and toHex(entry.R10) or nil,
+        R11 = entry.R11 and toHex(entry.R11) or nil,
+        R12 = entry.R12 and toHex(entry.R12) or nil,
+        R13 = entry.R13 and toHex(entry.R13) or nil,
+        R14 = entry.R14 and toHex(entry.R14) or nil,
+        R15 = entry.R15 and toHex(entry.R15) or nil,
+        EFLAGS = entry.FLAGS and toHex(entry.FLAGS) or (entry.EFLAGS and toHex(entry.EFLAGS) or nil),
+    }
+    if not targetIs64Bit() then
+        regs={}
+        for _,name in ipairs({"AX","BX","CX","DX","SI","DI","BP","SP","IP"}) do
+            regs["E"..name]=toHexLow32(entry["E"..name] or entry["R"..name])
+        end
+        instAddr=regs.EIP
+    end
+    return {
+        hit_number = i,
+        instruction_address = instAddr,
+        instruction = instStr,
+        registers = regs,
+    }
+end
+
 -- Start DBVM Watch: Hypervisor-level memory access monitoring
 -- This is the "Find what writes/reads" equivalent but at Ring -1 (invisible to games)
--- Start DBVM Watch: Hypervisor-level memory access monitoring
--- This is the "Find what writes/reads" equivalent but at Ring -1 (invisible to games)
+function ops.ready(fn)
+    local ok,value=pcall(fn)
+    return ok and value==true
+end
+
+function ops.watch(p)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    local a=ops.address(p.address)
+    local size,capacity,mode=p.size or 4,p.max_entries or 1000,p.mode or "w"
+    if not ops.int(size,1,4096) or not ops.int(capacity,1,100000) or
+        (mode~="w" and mode~="r" and mode~="rw" and mode~="x") then return ops.invalid("Invalid watch parameters") end
+    if not a then return ops.failure("INVALID_ADDRESS","Invalid address") end
+    local r,why=ops.lease(p,p.whole_page and (a & ~4095) or a,p.whole_page and 4096 or size)
+    if not r then return why end
+    if not ops.ready(dbk_initialized) then return ops.failure("DBK_NOT_LOADED","DBK unavailable") end
+    if not ops.ready(dbvm_initialized) then return ops.failure("DBVM_NOT_LOADED","DBVM unavailable") end
+    local fn=({w=dbvm_watch_writes,r=dbvm_watch_reads,rw=dbvm_watch_reads,x=dbvm_watch_executes})[mode]
+    if not fn or not dbvm_watch_disable or not dbvm_watch_retrievelog or not dbk_getPhysicalAddress then
+        return ops.failure("CE_API_UNAVAILABLE","DBVM watch API unavailable")
+    end
+    local translated,phys=pcall(dbk_getPhysicalAddress,a)
+    if not translated or not phys or phys==0 then return ops.failure("INVALID_ADDRESS","Physical address unavailable") end
+    local options=1+(p.whole_page and 2 or 0)+(p.log_stack and 8 or 0)
+    local started,id=pcall(fn,phys,size,options,capacity)
+    if not started or not ops.int(id,0,math.maxinteger) then return ops.failure("CE_API_ERROR","Watch setup failed") end
+    r.id,r.watch,r.key,r.physical,r.mode=id,true,toHex(a),phys,mode
+    serverState.active_watches[r.key]=r
+    return {success=true,status="monitoring",virtual_address=r.key,physical_address=toHex(phys),
+        watch_id=id,mode=mode,size=size,timeout_ms=r.timeout_ms,note="Poll and stop before expiry"}
+end
+
 function cmd_start_dbvm_watch(params)
-    local addr = params.address
-    local mode = params.mode or "w"  -- "w" = write, "r" = read, "rw" = both, "x" = execute
-    local maxEntries = params.max_entries or 1000  -- Internal buffer size
-    
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-    
-    -- 0. Safety Checks
-    if not dbk_initialized() then
-        return { success = false, error = "DBK driver not loaded. Go to Settings -> Debugger -> Kernelmode" }
-    end
-    
-    if not dbvm_initialized() then
-        -- Try to initialize if possible
-        pcall(dbvm_initialize)
-        if not dbvm_initialized() then
-            return { success = false, error = "DBVM not running. Go to Settings -> Debugger -> Use DBVM" }
-        end
-    end
-
-    -- 1. Get Physical Address (DBVM works on physical RAM)
-    local ok, phys = pcall(dbk_getPhysicalAddress, addr)
-    if not ok or not phys or phys == 0 then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            error = "Could not resolve physical address. Page might be paged out or invalid."
-        }
-    end
-    
-    -- 2. Check if already watching this address
-    local watchKey = toHex(addr)
-    if serverState.active_watches[watchKey] then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            error = "Already watching this address. Call stop_dbvm_watch first."
-        }
-    end
-    
-    -- 3. Configure watch options
-    -- Bit 0: Log multiple times (1 = yes)
-    -- Bit 1: Ignore size / log whole page (2)
-    -- Bit 2: Log FPU registers (4)
-    -- Bit 3: Log Stack (8)
-    local options = 1 + 2 + 8  -- Multiple logging + whole page + stack context
-    
-    -- 4. Start the appropriate watch based on mode
-    local watch_id
-    local okWatch, result
-    
-    log(string.format("Starting DBVM watch on Phys: 0x%X (Mode: %s)", phys, mode))
-
-    if mode == "x" then
-        if not dbvm_watch_executes then
-            return { success = false, error = "dbvm_watch_executes function missing from CE Lua engine" }
-        end
-        okWatch, result = pcall(dbvm_watch_executes, phys, 1, options, maxEntries)
-        watch_id = okWatch and result or nil
-    elseif mode == "r" or mode == "rw" then
-        okWatch, result = pcall(dbvm_watch_reads, phys, 1, options, maxEntries)
-        watch_id = okWatch and result or nil
-    else  -- default: write
-        okWatch, result = pcall(dbvm_watch_writes, phys, 1, options, maxEntries)
-        watch_id = okWatch and result or nil
-    end
-    
-    if not okWatch then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            physical_address = toHex(phys),
-            error = "DBVM watch CRASHED/FAILED: " .. tostring(result)
-        }
-    end
-    
-    if not watch_id then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            physical_address = toHex(phys),
-            error = "DBVM watch returned nil (check CE console for details)"
-        }
-    end
-    
-    -- 5. Store watch for later retrieval
-    serverState.active_watches[watchKey] = {
-        id = watch_id,
-        physical = phys,
-        mode = mode,
-        start_time = os.time()
-    }
-    
-    return {
-        success = true,
-        status = "monitoring",
-        virtual_address = toHex(addr),
-        physical_address = toHex(phys),
-        watch_id = watch_id,
-        mode = mode,
-        note = "Call poll_dbvm_watch to get logs without stopping, or stop_dbvm_watch to end"
-    }
+    return ops.watch(params)
 end
 
--- Poll DBVM Watch: Retrieve logged accesses WITHOUT stopping the watch
--- This is CRITICAL for continuous packet monitoring - logs can be polled repeatedly
+function ops.logs(r,limit)
+    local ok,entries=pcall(dbvm_watch_retrievelog,r.id)
+    if not ok or type(entries)~="table" then return nil,ops.failure("CE_API_ERROR","Watch retrieval failed") end
+    local hits={}
+    for i=1,math.min(#entries,limit) do
+        local valid,hit=pcall(formatDbvmLogEntry,i,entries[i])
+        if not valid then return nil,ops.failure("CE_API_ERROR","Malformed watch record") end
+        hits[i]=hit
+    end
+    return hits
+end
+
+function ops.watchResults(params,stop)
+    local a=ops.address(params.address)
+    if not a then return ops.failure("INVALID_ADDRESS","Invalid address") end
+    local r=serverState.active_watches[toHex(a)]
+    if not r then return ops.failure("NOT_FOUND","No owned watch") end
+    local n=stop and 100000 or (params.max_results or 1000)
+    if not ops.int(n,1,100000) then return ops.invalid("Invalid result limit") end
+    local hits,err=ops.logs(r,n)
+    local elapsed=ops.elapsed(r.started)//1000
+    local result={success=true,virtual_address=r.key,physical_address=toHex(r.physical),
+        mode=r.mode,hits=hits,hit_count=hits and #hits}
+    if stop then
+        local ok,reason=ops.release(r)
+        if not ok then return ops.failure("CE_API_ERROR",reason) end
+        result.duration_seconds=elapsed
+    else
+        result.status,result.uptime_seconds,result.cleared="active",elapsed,false
+        result.release_error=r.failure
+        if hits and params.clear~=false and type(dbvm_watch_clearlog)=="function" then
+            local ok,cleared=pcall(dbvm_watch_clearlog,r.id)
+            result.cleared=ok and cleared==true
+        end
+    end
+    return err or result
+end
+
 function cmd_poll_dbvm_watch(params)
-    local addr = params.address
-    local clear = (params.clear ~= false)  -- nil→true, false→false, true→true
-    local max_results = params.max_results or 1000
-    
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-    
-    local watchKey = toHex(addr)
-    local watchInfo = serverState.active_watches[watchKey]
-    
-    if not watchInfo then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            error = "No active watch found for this address. Call start_dbvm_watch first."
-        }
-    end
-    
-    local watch_id = watchInfo.id
-    local results = {}
-    
-    -- Retrieve log entries (DBVM accumulates these automatically)
-    local okLog, log = pcall(dbvm_watch_retrievelog, watch_id)
-    
-    if okLog and log then
-        local count = math.min(#log, max_results)
-        for i = 1, count do
-            local entry = log[i]
-            -- For packet capture, we need the stack pointer to read [ESP+4]
-            -- ESP/RSP contains the stack pointer at time of execution
-            local hitData = {
-                hit_number = i,
-                -- 32-bit game uses ESP, 64-bit uses RSP
-                ESP = entry.RSP and toHexLow32(entry.RSP) or nil,
-                RSP = entry.RSP and toHex(entry.RSP) or nil,
-                EIP = entry.RIP and toHexLow32(entry.RIP) or nil,
-                RIP = entry.RIP and toHex(entry.RIP) or nil,
-                -- Include key registers that might hold packet buffer
-                EAX = entry.RAX and toHexLow32(entry.RAX) or nil,
-                ECX = entry.RCX and toHexLow32(entry.RCX) or nil,
-                EDX = entry.RDX and toHexLow32(entry.RDX) or nil,
-                EBX = entry.RBX and toHexLow32(entry.RBX) or nil,
-                ESI = entry.RSI and toHexLow32(entry.RSI) or nil,
-                EDI = entry.RDI and toHexLow32(entry.RDI) or nil,
-            }
-            table.insert(results, hitData)
-        end
-    end
-
-    if clear then
-        pcall(dbvm_watch_clearlog, watch_id)
-    end
-
-    local uptime = os.time() - (watchInfo.start_time or os.time())
-    
-    return {
-        success = true,
-        status = "active",
-        virtual_address = toHex(addr),
-        physical_address = toHex(watchInfo.physical),
-        mode = watchInfo.mode,
-        uptime_seconds = uptime,
-        hit_count = #results,
-        hits = results,
-        note = "Watch still active. Call again to get more logs, or stop_dbvm_watch to end."
-    }
+    return ops.watchResults(params,false)
 end
 
--- Stop DBVM Watch: Retrieve logged accesses and disable monitoring
--- Returns all instructions that touched the monitored memory
 function cmd_stop_dbvm_watch(params)
-    local addr = params.address
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
-    
-    local watchKey = toHex(addr)
-    local watchInfo = serverState.active_watches[watchKey]
-    
-    if not watchInfo then
-        return {
-            success = false,
-            virtual_address = toHex(addr),
-            error = "No active watch found for this address"
-        }
+    return ops.watchResults(params,true)
+end
+
+-- >>> BEGIN UNIT-25 Bounded access observations <<<
+function ops.traceStep(j,elapsed)
+    local r=j.resource
+    if r.callbackError then return ops.failure("CE_API_ERROR","Breakpoint callback failed") end
+    local hits,err
+    if r.watch then
+        hits,err=ops.logs(r,100)
+        if not hits then return err end
+    else
+        hits=ringBufferToArray(serverState.breakpoint_hits[r.id])
     end
-    
-    local watch_id = watchInfo.id
-    local results = {}
-    
-    -- 1. Retrieve the log of all memory accesses
-    local okLog, log = pcall(dbvm_watch_retrievelog, watch_id)
-    
-    if okLog and log then
-        -- Parse each log entry (contains CPU context at time of access)
-        for i, entry in ipairs(log) do
-            local hitData = {
-                hit_number = i,
-                instruction_address = entry.RIP and toHex(entry.RIP) or nil,
-                instruction = entry.RIP and (pcall(disassemble, entry.RIP) and disassemble(entry.RIP) or "???") or "???",
-                -- CPU registers at time of access
-                registers = {
-                    RAX = entry.RAX and toHex(entry.RAX) or nil,
-                    RBX = entry.RBX and toHex(entry.RBX) or nil,
-                    RCX = entry.RCX and toHex(entry.RCX) or nil,
-                    RDX = entry.RDX and toHex(entry.RDX) or nil,
-                    RSI = entry.RSI and toHex(entry.RSI) or nil,
-                    RDI = entry.RDI and toHex(entry.RDI) or nil,
-                    RBP = entry.RBP and toHex(entry.RBP) or nil,
-                    RSP = entry.RSP and toHex(entry.RSP) or nil,
-                    RIP = entry.RIP and toHex(entry.RIP) or nil
-                }
-            }
-            table.insert(results, hitData)
+    for _,h in ipairs(hits) do
+        local ip=h.instruction_address
+        if not ip or ip=="nil" or not h.instruction or h.instruction=="???" or not next(h.registers or {}) then
+            return ops.failure("CE_API_ERROR","Missing instruction or registers")
+        end
+        if not j.seen[ip] then
+            j.seen[ip]=true
+            j.hits[#j.hits+1]={instruction_address=ip,instruction=h.instruction,registers=h.registers,ip_kind="reported_ip"}
+            if #j.hits>=j.limit then break end
         end
     end
-    
-    -- 2. Disable the watch
-    pcall(dbvm_watch_disable, watch_id)
-    
-    -- 3. Clean up
-    serverState.active_watches[watchKey] = nil
-    
-    local duration = os.time() - (watchInfo.start_time or os.time())
-    
-    return {
-        success = true,
-        virtual_address = toHex(addr),
-        physical_address = toHex(watchInfo.physical),
-        mode = watchInfo.mode,
-        hit_count = #results,
-        duration_seconds = duration,
-        hits = results,
-        note = #results > 0 and "Found instructions that accessed the memory" or "No accesses detected during monitoring"
-    }
+    if elapsed>=j.duration or #j.hits>=j.limit then
+        return {success=true,backend=r.watch and "dbvm" or "hardware",effective_mode=j.mode,
+            stop_reason=#j.hits>=j.limit and "max_hits" or "duration",elapsed_ms=elapsed,
+            hit_count=#j.hits,hits=j.hits}
+    end
 end
+
+function ops.releaseTrace(j)
+    local r=j.resource
+    r.private=nil
+    local ok,why=ops.release(r)
+    if not ok then return why end
+end
+
+function cmd_trace_access_once(params)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    local a=ops.address(params.address)
+    if not a then return ops.failure("INVALID_ADDRESS","Invalid trace address") end
+    local d,n,mode=ops.default(params.duration_ms,3000),ops.default(params.max_hits,10),ops.default(params.mode,"w")
+    if a%4~=0 or not ops.int(d,50,10000) or not ops.int(n,1,100) or
+        (mode~="w" and mode~="rw" and mode~="r") then return ops.invalid("Invalid trace parameters") end
+    local j,why=ops.job(params,d)
+    if not j then return why end
+    j.mode=mode=="w" and "w" or "rw"
+    local watchFn=({w=dbvm_watch_writes,rw=dbvm_watch_reads})[j.mode]
+    local result
+    if watchFn and dbk_getPhysicalAddress and dbvm_watch_retrievelog and dbvm_watch_disable
+        and ops.ready(dbk_initialized) and ops.ready(dbvm_initialized) then
+        result=ops.watch({address=a,mode=j.mode,max_entries=100})
+        j.resource=serverState.active_watches[toHex(a)]
+    else
+        if not debug_setBreakpoint or not debug_getBreakpointList or not ops.ready(debug_isDebugging) then
+            return ops.failure("CE_API_UNAVAILABLE","No active supported debugger")
+        end
+        result=ops.breakpoint({address=a,id=j.token,access_type=j.mode,max_hits=100},"data")
+        j.resource=serverState.breakpoints[result.id]
+    end
+    if not result.success then return result end
+    j.resource.private=true
+    j.hits,j.seen,j.duration,j.limit={}, {},d,n
+    j.step,j.cleanup=ops.traceStep,ops.releaseTrace
+    return ops.pending(j)
+end
+-- <<< END UNIT-25 >>>
 
 -- >>> BEGIN UNIT-23 Debug Multimedia <<<
 
@@ -2453,7 +3562,7 @@ function cmd_output_debug_string(params)
         return { success = false, error = "message must be a string", error_code = "INVALID_PARAMS" }
     end
     local ok, err = pcall(outputDebugString, message)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2468,7 +3577,7 @@ function cmd_speak_text(params)
     else
         ok, err = pcall(speak, text)
     end
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2477,13 +3586,13 @@ function cmd_play_sound(params)
         return { success = false, error = "Invalid filename", error_code = "INVALID_PARAMS" }
     end
     local ok, err = pcall(playSound, params.filename)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
 function cmd_beep(params)
     local ok, err = pcall(beep)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2493,7 +3602,7 @@ function cmd_set_progress_state(params)
         return { success = false, error = "state must be one of: none, normal, paused, error, indeterminate", error_code = "INVALID_PARAMS" }
     end
     local ok, err = pcall(setProgressState, tbState)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2504,7 +3613,7 @@ function cmd_set_progress_value(params)
         return { success = false, error = "current and max must be numbers", error_code = "INVALID_PARAMS" }
     end
     local ok, err = pcall(setProgressValue, current, max)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2516,10 +3625,9 @@ end
 -- Requires DBK kernel driver and/or DBVM hypervisor to be loaded.
 -- ============================================================================
 
--- MDL handles for active mapMemory() calls, keyed by mapped-address hex string.
--- mapMemory() returns (address, mdl); unmapMemory() needs the mdl to release it.
--- Cleared by cleanupZombieState() on bridge stop/restart.
-local mappedMemoryMDL = {}
+-- MDL handles for active mapMemory() calls are stored in serverState.mapped_memory_mdl,
+-- keyed by mapped-address hex string, and released by cleanupZombieState() on stop/restart.
+serverState.mapped_memory_mdl = serverState.mapped_memory_mdl or {}
 
 local function dbkNotLoadedError()
     return {
@@ -2550,7 +3658,7 @@ end
 function cmd_read_process_memory_cr3(params)
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
     local cr3_str  = params.cr3
@@ -2558,28 +3666,31 @@ function cmd_read_process_memory_cr3(params)
     local size     = tonumber(params.size)
 
     if not cr3_str or not addr_str or not size or size <= 0 then
-        return { success = false, error = "Parameters cr3, address and size are required" }
+        return { success = false, error = "Parameters cr3, address and size are required", error_code = "INVALID_PARAMS" }
     end
+    size = math.min(size, 1048576) -- Cap at 1 MB matching read_memory
 
     local cr3  = type(cr3_str)  == "string" and getAddressSafe(cr3_str)  or cr3_str
     local addr = type(addr_str) == "string" and getAddressSafe(addr_str) or addr_str
     if not cr3 or not addr then
-        return { success = false, error = "Invalid cr3 or address value" }
+        return { success = false, error = "Invalid cr3 or address value", error_code = "INVALID_ADDRESS" }
     end
 
     local ok, byteTable = pcall(readProcessMemoryCR3, cr3, addr, size)
     if not ok then return dbkNotLoadedError() end
     if not byteTable then
-        return { success = false, error = "Read failed — page may be paged out or invalid" }
+        return { success = false, error = "Read failed — page may be paged out or invalid", error_code = "INVALID_ADDRESS" }
     end
 
     return { success = true, bytes = byteTable, size = #byteTable }
 end
 
 function cmd_write_process_memory_cr3(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "CR3 memory writing")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
     local cr3_str  = params.cr3
@@ -2587,13 +3698,13 @@ function cmd_write_process_memory_cr3(params)
     local bytes    = params.bytes
 
     if not cr3_str or not addr_str or not bytes or type(bytes) ~= "table" then
-        return { success = false, error = "Parameters cr3, address and bytes (list) are required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Parameters cr3, address and bytes (list) are required" }
     end
 
     local cr3  = type(cr3_str)  == "string" and getAddressSafe(cr3_str)  or cr3_str
     local addr = type(addr_str) == "string" and getAddressSafe(addr_str) or addr_str
     if not cr3 or not addr then
-        return { success = false, error = "Invalid cr3 or address value" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid cr3 or address value" }
     end
 
     local ok = pcall(writeProcessMemoryCR3, cr3, addr, bytes)
@@ -2603,64 +3714,72 @@ function cmd_write_process_memory_cr3(params)
 end
 
 function cmd_map_memory(params)
+    local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Kernel memory mapping")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
 
     local addr_str = params.address
     local size     = tonumber(params.size)
 
     if not addr_str or not size or size <= 0 then
-        return { success = false, error = "Parameters address and size are required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Parameters address and size are required" }
     end
 
     local addr = type(addr_str) == "string" and getAddressSafe(addr_str) or addr_str
     if not addr then
-        return { success = false, error = "Invalid address value" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address value" }
     end
 
     local ok, mappedAddr, mdl = pcall(mapMemory, addr, size)
     if not ok then return dbkNotLoadedError() end
     if not mappedAddr then
-        return { success = false, error = "mapMemory failed — address may be invalid or DBK not loaded" }
+        return { success = false, error_code = "CE_API_ERROR", error = "mapMemory failed — address may be invalid or DBK not loaded" }
     end
 
     local key = toHex(mappedAddr)
-    mappedMemoryMDL[key] = mdl  -- retain MDL so unmap_memory can release it
+    serverState.mapped_memory_mdl[key] = { address = mappedAddr, mdl = mdl }  -- retain address + MDL so unmap_memory/cleanupZombieState can release it
 
     return { success = true, mapped_address = key }
 end
 
 function cmd_unmap_memory(params)
+    local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Kernel memory unmapping")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
 
     local addr_str = params.mapped_address
     if not addr_str then
-        return { success = false, error = "Parameter mapped_address is required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Parameter mapped_address is required" }
     end
 
     local addr = type(addr_str) == "string" and getAddressSafe(addr_str) or addr_str
     if not addr then
-        return { success = false, error = "Invalid mapped_address value" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid mapped_address value" }
     end
 
     local key = toHex(addr)
-    local ok  = pcall(unmapMemory, addr, mappedMemoryMDL[key])
+    local entry = serverState.mapped_memory_mdl[key]
+    local mdl = type(entry) == "table" and entry.mdl or entry
+    local ok  = pcall(unmapMemory, addr, mdl)
     if not ok then return dbkNotLoadedError() end
 
-    mappedMemoryMDL[key] = nil
+    serverState.mapped_memory_mdl[key] = nil
 
     return { success = true }
 end
 
 function cmd_dbk_writes_ignore_write_protection(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "DBK write-protection bypass")
+    if blocked then return blocked end
     local enable = params.enable
     if type(enable) ~= "boolean" then
-        return { success = false, error = "Parameter enable (boolean) is required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Parameter enable (boolean) is required" }
     end
 
     local ok = pcall(dbk_writesIgnoreWriteProtection, enable)
@@ -2672,26 +3791,26 @@ end
 function cmd_get_physical_address_cr3(params)
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
 
     local cr3_str = params.cr3
     local va_str  = params.virtual_address
 
     if not cr3_str or not va_str then
-        return { success = false, error = "Parameters cr3 and virtual_address are required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Parameters cr3 and virtual_address are required" }
     end
 
     local cr3 = type(cr3_str) == "string" and getAddressSafe(cr3_str) or cr3_str
     local va  = type(va_str)  == "string" and getAddressSafe(va_str)  or va_str
     if not cr3 or not va then
-        return { success = false, error = "Invalid cr3 or virtual_address value" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid cr3 or virtual_address value" }
     end
 
     local ok, phys = pcall(getPhysicalAddressCR3, cr3, va)
     if not ok then return dbkNotLoadedError() end
     if not phys then
-        return { success = false, error = "Address not paged — virtual address may not be mapped in this CR3" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Address not paged — virtual address may not be mapped in this CR3" }
     end
 
     return { success = true, physical_address = toHex(phys) }
@@ -2702,36 +3821,33 @@ end
 -- ============================================================================
 -- UNIT-20a: Safe File I/O and Clipboard Tools
 -- ============================================================================
-
-local function sanitizeFilename(f)
-    if type(f) ~= "string" or f == "" then return nil, "Invalid filename" end
-    if f:find("%.%.") then return nil, "Path traversal not allowed" end
-    return f, nil
-end
+-- sanitizeFilename() is shared from UNIT-05.
 
 function cmd_file_exists(params)
     local filename = params.filename
     local f, err = sanitizeFilename(filename)
-    if not f then return { success = false, error = err } end
+    if not f then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     local ok, result = pcall(fileExists, f)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     return { success = true, exists = result == true }
 end
 
 function cmd_delete_file(params)
+    local blocked = _checkSecurity("allow_fs_write", "CE_MCP_ALLOW_FS_WRITE", "File deletion")
+    if blocked then return blocked end
     local filename = params.filename
     local f, err = sanitizeFilename(filename)
-    if not f then return { success = false, error = err } end
+    if not f then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     local ok, result = pcall(deleteFile, f)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     return { success = true }
 end
 
 local function listPathEntries(path, ceFn, resultKey)
     local f, err = sanitizeFilename(path)
-    if not f then return { success = false, error = err } end
+    if not f then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     local ok, result = pcall(ceFn, f)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     local entries = {}
     if type(result) == "table" then
         for _, v in ipairs(result) do table.insert(entries, v) end
@@ -2749,18 +3865,18 @@ end
 
 function cmd_get_temp_folder(params)
     local ok, result = pcall(getTempFolder)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     return { success = true, path = tostring(result) }
 end
 
 function cmd_get_file_version(params)
     local f, err = sanitizeFilename(params.filename)
-    if not f then return { success = false, error = err } end
+    if not f then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     -- getFileVersion returns two values; wrap in a closure so pcall captures both
     local ok, errOrRaw, verTable = pcall(function() return getFileVersion(f) end)
-    if not ok then return { success = false, error = tostring(errOrRaw) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(errOrRaw) } end
     if type(verTable) ~= "table" then
-        return { success = false, error = "getFileVersion did not return a version table" }
+        return { success = false, error_code = "CE_API_ERROR", error = "getFileVersion did not return a version table" }
     end
     local major   = verTable.major   or 0
     local minor   = verTable.minor   or 0
@@ -2778,15 +3894,17 @@ end
 
 function cmd_read_clipboard(params)
     local ok, result = pcall(readFromClipboard)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     return { success = true, text = tostring(result or "") }
 end
 
 function cmd_write_clipboard(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Writing clipboard")
+    if blocked then return blocked end
     local text = params.text
-    if type(text) ~= "string" then return { success = false, error = "text must be a string" } end
+    if type(text) ~= "string" then return { success = false, error_code = "INVALID_PARAMS", error = "text must be a string" } end
     local ok, err = pcall(writeToClipboard, text)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -2794,24 +3912,25 @@ end
 
 -- ============================================================================
 -- UNIT-20b: Shell Execution Handlers
--- NOTE: Security gate (CE_MCP_ALLOW_SHELL env var check) is enforced on the
---       Python side, before this Lua code is ever reached.
+-- NOTE: Security gate (CE_MCP_ALLOW_SHELL) is enforced on BOTH Python and Lua sides.
 -- ============================================================================
 
 -- run_command: Wraps CE's runCommand(exepath, parameters, pathtoexecutein)
 -- Returns output string and exit code. SECURITY: arbitrary code execution.
 function cmd_run_command(params)
+    local blocked = _checkSecurity("allow_shell", "CE_MCP_ALLOW_SHELL", "Shell execution")
+    if blocked then return blocked end
     local command = params.command
     local args = params.args or ""
 
     if not command or command == "" then
-        return { success = false, error = "No command provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "No command provided" }
     end
 
     local ok, output, exitCode = pcall(runCommand, command, args)
 
     if not ok then
-        return { success = false, error = "runCommand failed: " .. tostring(output) }
+        return { success = false, error_code = "CE_API_ERROR", error = "runCommand failed: " .. tostring(output) }
     end
 
     return {
@@ -2824,6 +3943,8 @@ end
 -- shell_execute: Wraps CE's shellExecute(command, parameters, folder, showcommand)
 -- SECURITY: arbitrary code execution via Windows ShellExecute.
 function cmd_shell_execute(params)
+    local blocked = _checkSecurity("allow_shell", "CE_MCP_ALLOW_SHELL", "Shell execution")
+    if blocked then return blocked end
     local command = params.command
     local args = params.args or ""
     local verb = string.lower(params.verb or "open")
@@ -2831,7 +3952,7 @@ function cmd_shell_execute(params)
     local showCommand = params.showcommand
 
     if not command or command == "" then
-        return { success = false, error = "No command provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "No command provided" }
     end
 
     -- CE's shellExecute wrapper does not expose an explicit "verb" argument.
@@ -2847,7 +3968,7 @@ function cmd_shell_execute(params)
     local ok, err = pcall(shellExecute, command, args, workingDir ~= "" and workingDir or nil, showCommand)
 
     if not ok then
-        return { success = false, error = "shellExecute failed: " .. tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = "shellExecute failed: " .. tostring(err) }
     end
 
     return { success = true }
@@ -2930,6 +4051,8 @@ local function readElementProps(el)
 end
 
 function cmd_create_structure(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Creating CE structures")
+    if blocked then return blocked end
     local name = params.name
     if not name or name == "" then
         return { success = false, error = "name is required", error_code = "INVALID_PARAMS" }
@@ -2995,6 +4118,8 @@ function cmd_get_structure_by_name(params)
 end
 
 function cmd_add_element_to_structure(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Modifying CE structures")
+    if blocked then return blocked end
     local ename  = params.name
     local offset = params.offset
     local etype  = params.type
@@ -3089,6 +4214,8 @@ function cmd_export_structure_to_xml(params)
 end
 
 function cmd_delete_structure(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Deleting CE structures")
+    if blocked then return blocked end
     local structure, err = resolveStructure(params)
     if not structure then return err end
 
@@ -3133,11 +4260,9 @@ end
 
 -- Validates a table-file path: non-empty string, no directory traversal.
 local function unit18_check_filename(filename)
-    if type(filename) ~= "string" or filename == "" then
-        return { success = false, error = "filename required", error_code = "INVALID_PARAMS" }
-    end
-    if filename:find("%.%.") then
-        return { success = false, error = "Path traversal not allowed", error_code = "INVALID_PARAMS" }
+    local ok, err = sanitizeFilename(filename)
+    if not ok then
+        return { success = false, error = err, error_code = "INVALID_PARAMS" }
     end
 end
 
@@ -3164,10 +4289,28 @@ local function unit18_rec_to_table(rec)
         value       = prop("Value")       or "",
         offsets     = offsets,
         enabled     = prop("Active")      or false,
+        is_group_header = prop("IsGroupHeader") or false,
     }
 end
 
+local function unit18_attach_parent(al, rec, parentId)
+    if parentId == nil then return nil end
+    local parent, perr = unit18_get_rec_by_id(al, parentId)
+    if not parent then
+        pcall(function() rec:delete() end)
+        return perr
+    end
+    local ok, err = pcall(function() rec:appendToEntry(parent) end)
+    if not ok then
+        pcall(function() rec:delete() end)
+        return { success = false, error = "Failed to attach to parent record: " .. tostring(err), error_code = "INTERNAL_ERROR" }
+    end
+    return nil
+end
+
 function cmd_load_table(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Loading cheat tables")
+    if blocked then return blocked end
     local filename = params.filename
     local err = unit18_check_filename(filename)
     if err then return err end
@@ -3180,6 +4323,8 @@ function cmd_load_table(params)
 end
 
 function cmd_save_table(params)
+    local blocked = _checkSecurity("allow_fs_write", "CE_MCP_ALLOW_FS_WRITE", "Saving cheat tables")
+    if blocked then return blocked end
     local filename = params.filename
     local err = unit18_check_filename(filename)
     if err then return err end
@@ -3192,8 +4337,8 @@ function cmd_save_table(params)
 end
 
 function cmd_get_address_list(params)
-    local offset = params.offset or 0
-    local limit  = params.limit  or 100
+    local offset = math.max(0, tonumber(params.offset) or 0)
+    local limit  = math.max(1, math.min(tonumber(params.limit) or 100, 10000))
 
     local al, aerr = unit18_get_al()
     if not al then return aerr end
@@ -3251,6 +4396,8 @@ function cmd_get_memory_record(params)
 end
 
 function cmd_create_memory_record(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Creating memory records")
+    if blocked then return blocked end
     local description = params.description
     local address     = params.address
     local typeStr     = string.lower(params.type or "dword")
@@ -3302,6 +4449,8 @@ function cmd_create_memory_record(params)
 end
 
 function cmd_delete_memory_record(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Deleting memory records")
+    if blocked then return blocked end
     local id = params.id
     if id == nil then
         return { success = false, error = "id required", error_code = "INVALID_PARAMS" }
@@ -3342,6 +4491,8 @@ function cmd_get_memory_record_value(params)
 end
 
 function cmd_set_memory_record_value(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Setting memory record values")
+    if blocked then return blocked end
     local id    = params.id
     local value = params.value
     if id == nil then
@@ -3363,6 +4514,192 @@ function cmd_set_memory_record_value(params)
     end
 
     return { success = true }
+end
+
+function cmd_create_pointer_record(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Creating pointer records")
+    if blocked then return blocked end
+    local description = params.description
+    local base        = params.base
+    local offsets     = params.offsets
+    local typeStr     = string.lower(params.type or "dword")
+    local parentId    = params.parent_id
+
+    if type(description) ~= "string" or description == "" then
+        return { success = false, error = "description required", error_code = "INVALID_PARAMS" }
+    end
+    if type(base) ~= "string" or base == "" then
+        return { success = false, error = "base address or symbol required", error_code = "INVALID_PARAMS" }
+    end
+    if type(offsets) ~= "table" or #offsets == 0 then
+        return { success = false, error = "offsets must be a non-empty array of integers", error_code = "INVALID_PARAMS" }
+    end
+
+    local vtName = UNIT18_TYPE_MAP[typeStr]
+    if not vtName then
+        return { success = false, error = "Unknown type: " .. typeStr, error_code = "INVALID_PARAMS" }
+    end
+
+    local parsedOffsets = {}
+    for i = 1, #offsets do
+        local v = parseHexOrInt(offsets[i])
+        if type(v) ~= "number" then
+            return { success = false, error = "Invalid offset at index " .. tostring(i), error_code = "INVALID_PARAMS" }
+        end
+        parsedOffsets[i] = math.floor(v)
+    end
+
+    local al, aerr = unit18_get_al()
+    if not al then return aerr end
+
+    local okC, rec = pcall(function() return al:createMemoryRecord() end)
+    if not okC or not rec then
+        return { success = false, error = tostring(rec), error_code = "INTERNAL_ERROR" }
+    end
+
+    local okSet, setErr = pcall(function()
+        rec.Description = description
+        rec.Address = base
+        if not pcall(function() rec.VarType = vtName end) then
+            rec.VarType = _G[vtName]
+        end
+        -- CE MemoryRecord stores Offset[0] as the LAST (final) offset in the chain,
+        -- while MCP pointer chains pass offsets top-down [first, ..., last].
+        local n = #parsedOffsets
+        rec.OffsetCount = n
+        for i = 0, n - 1 do
+            rec.Offset[i] = parsedOffsets[n - i]
+        end
+    end)
+    if not okSet then
+        pcall(function() rec:delete() end)
+        return { success = false, error = "Failed to configure pointer record: " .. tostring(setErr), error_code = "INTERNAL_ERROR" }
+    end
+
+    local perr = unit18_attach_parent(al, rec, parentId)
+    if perr then return perr end
+
+    local okId, recId = pcall(function() return rec.ID end)
+    return { success = true, id = okId and recId or nil, record = unit18_rec_to_table(rec) }
+end
+
+function cmd_create_script_record(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Creating script records")
+    if blocked then return blocked end
+    local description = params.description
+    local script      = params.script
+    local parentId    = params.parent_id
+
+    if type(description) ~= "string" or description == "" then
+        return { success = false, error = "description required", error_code = "INVALID_PARAMS" }
+    end
+    if type(script) ~= "string" or script == "" then
+        return { success = false, error = "script required", error_code = "INVALID_PARAMS" }
+    end
+
+    local luaBlocked = _checkEmbeddedLuaSecurity(script)
+    if luaBlocked then return luaBlocked end
+
+    local al, aerr = unit18_get_al()
+    if not al then return aerr end
+
+    local okC, rec = pcall(function() return al:createMemoryRecord() end)
+    if not okC or not rec then
+        return { success = false, error = tostring(rec), error_code = "INTERNAL_ERROR" }
+    end
+
+    local okSet, setErr = pcall(function()
+        rec.Description = description
+        if not pcall(function() rec.Type = vtAutoAssembler end) then
+            rec.VarType = "vtAutoAssembler"
+        end
+        rec.Script = script
+    end)
+    if not okSet then
+        pcall(function() rec:delete() end)
+        return { success = false, error = "Failed to configure script record: " .. tostring(setErr), error_code = "INTERNAL_ERROR" }
+    end
+
+    local perr = unit18_attach_parent(al, rec, parentId)
+    if perr then return perr end
+
+    local okId, recId = pcall(function() return rec.ID end)
+    return { success = true, id = okId and recId or nil, record = unit18_rec_to_table(rec) }
+end
+
+function cmd_create_group_header(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Creating group headers")
+    if blocked then return blocked end
+    local description = params.description
+    local parentId    = params.parent_id
+
+    if type(description) ~= "string" or description == "" then
+        return { success = false, error = "description required", error_code = "INVALID_PARAMS" }
+    end
+
+    local al, aerr = unit18_get_al()
+    if not al then return aerr end
+
+    local okC, rec = pcall(function() return al:createMemoryRecord() end)
+    if not okC or not rec then
+        return { success = false, error = tostring(rec), error_code = "INTERNAL_ERROR" }
+    end
+
+    local okSet, setErr = pcall(function()
+        rec.Description = description
+        rec.IsGroupHeader = true
+    end)
+    if not okSet then
+        pcall(function() rec:delete() end)
+        return { success = false, error = "Failed to configure group header: " .. tostring(setErr), error_code = "INTERNAL_ERROR" }
+    end
+
+    local perr = unit18_attach_parent(al, rec, parentId)
+    if perr then return perr end
+
+    local okId, recId = pcall(function() return rec.ID end)
+    return { success = true, id = okId and recId or nil, record = unit18_rec_to_table(rec) }
+end
+
+function cmd_set_memory_record_active(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Toggling memory record active state")
+    if blocked then return blocked end
+
+    local id     = params.id
+    local active = params.active
+    if id == nil then
+        return { success = false, error = "id required", error_code = "INVALID_PARAMS" }
+    end
+    if type(active) ~= "boolean" then
+        return { success = false, error = "active (boolean) required", error_code = "INVALID_PARAMS" }
+    end
+
+    local al, aerr = unit18_get_al()
+    if not al then return aerr end
+
+    local rec, rerr = unit18_get_rec_by_id(al, id)
+    if not rec then return rerr end
+
+    -- Enforce embedded {$lua}/{$c}/LoadLibrary/CreateThread gate on BOTH activation and deactivation
+    local okSc, sc = pcall(function() return rec.Script end)
+    if okSc and type(sc) == "string" and sc ~= "" then
+        local luaBlocked = _checkEmbeddedLuaSecurity(sc)
+        if luaBlocked then return luaBlocked end
+    end
+
+    local ok, cerr = pcall(function() rec.Active = active end)
+    if not ok then
+        return { success = false, error = tostring(cerr), error_code = "INTERNAL_ERROR" }
+    end
+
+    local okAct, currentActive = pcall(function() return rec.Active end)
+    return {
+        success = true,
+        id = id,
+        requested = active,
+        active = okAct and currentActive or false,
+        record = unit18_rec_to_table(rec),
+    }
 end
 
 -- >>> END UNIT-19 <<<
@@ -3394,16 +4731,16 @@ end
 -- Execute a no-return CE key API (keyDown / keyUp / doKeyPress) and return {success}.
 local function run_key_action(fn, vk, fn_name)
     local ok, err = pcall(fn, vk)
-    if not ok then return { success = false, error = fn_name .. " failed: " .. tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = fn_name .. " failed: " .. tostring(err) } end
     return { success = true }
 end
 
 function cmd_get_pixel(params)
     local x, y, err = parse_xy(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
 
     local ok, rgb = pcall(getPixel, x, y)
-    if not ok then return { success = false, error = "getPixel failed: " .. tostring(rgb) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = "getPixel failed: " .. tostring(rgb) } end
     -- Windows COLORREF format: 0x00BBGGRR
     local r = rgb % 256
     local g = math.floor(rgb / 256) % 256
@@ -3413,43 +4750,51 @@ end
 
 function cmd_get_mouse_pos(params)
     local ok, x, y = pcall(getMousePos)
-    if not ok then return { success = false, error = "getMousePos failed: " .. tostring(x) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = "getMousePos failed: " .. tostring(x) } end
     return { success = true, x = x, y = y }
 end
 
 function cmd_set_mouse_pos(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Mouse input automation")
+    if blocked then return blocked end
     local x, y, err = parse_xy(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
 
     local ok, e = pcall(setMousePos, x, y)
-    if not ok then return { success = false, error = "setMousePos failed: " .. tostring(e) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = "setMousePos failed: " .. tostring(e) } end
     return { success = true }
 end
 
 function cmd_is_key_pressed(params)
     local vk, err = parse_vk(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
 
     local ok, pressed = pcall(isKeyPressed, vk)
-    if not ok then return { success = false, error = "isKeyPressed failed: " .. tostring(pressed) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = "isKeyPressed failed: " .. tostring(pressed) } end
     return { success = true, pressed = pressed == true }
 end
 
 function cmd_key_down(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Keyboard input automation")
+    if blocked then return blocked end
     local vk, err = parse_vk(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     return run_key_action(keyDown, vk, "keyDown")
 end
 
 function cmd_key_up(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Keyboard input automation")
+    if blocked then return blocked end
     local vk, err = parse_vk(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     return run_key_action(keyUp, vk, "keyUp")
 end
 
 function cmd_do_key_press(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Keyboard input automation")
+    if blocked then return blocked end
     local vk, err = parse_vk(params)
-    if err then return { success = false, error = err } end
+    if err then return { success = false, error_code = "INVALID_PARAMS", error = err } end
     return run_key_action(doKeyPress, vk, "doKeyPress")
 end
 
@@ -3458,9 +4803,9 @@ function cmd_get_screen_info(params)
     local ok_h, height = pcall(getScreenHeight)
     local ok_d, dpi    = pcall(getScreenDPI)
 
-    if not ok_w then return { success = false, error = "getScreenWidth failed: " .. tostring(width) } end
-    if not ok_h then return { success = false, error = "getScreenHeight failed: " .. tostring(height) } end
-    if not ok_d then return { success = false, error = "getScreenDPI failed: " .. tostring(dpi) } end
+    if not ok_w then return { success = false, error_code = "CE_API_ERROR", error = "getScreenWidth failed: " .. tostring(width) } end
+    if not ok_h then return { success = false, error_code = "CE_API_ERROR", error = "getScreenHeight failed: " .. tostring(height) } end
+    if not ok_d then return { success = false, error_code = "CE_API_ERROR", error = "getScreenDPI failed: " .. tostring(dpi) } end
 
     return { success = true, width = width, height = height, dpi = dpi }
 end
@@ -3473,10 +4818,9 @@ end
 -- No process guard required: these APIs are system-wide window operations.
 -- ============================================================================
 
--- Shared helper: parse a hex window-handle string into a number.
--- Returns the number, or nil if the string is missing/invalid.
+-- Shared helper: parse a hex window-handle string (with or without 0x prefix) or number.
 local function parseHandle(hexStr)
-    return tonumber(hexStr, 16)
+    return parseHexOrInt(hexStr)
 end
 
 function cmd_find_window(params)
@@ -3484,7 +4828,7 @@ function cmd_find_window(params)
     local class_name = params.class_name
 
     if not title and not class_name then
-        return { success = false, error = "At least one of title or class_name must be provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "At least one of title or class_name must be provided" }
     end
 
     local ok, handle = pcall(function()
@@ -3492,7 +4836,7 @@ function cmd_find_window(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(handle) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(handle) }
     end
 
     if not handle or handle == 0 then
@@ -3505,7 +4849,7 @@ end
 function cmd_get_window_caption(params)
     local handle = parseHandle(params.handle)
     if not handle then
-        return { success = false, error = "Invalid handle" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Invalid handle" }
     end
 
     local ok, caption = pcall(function()
@@ -3513,7 +4857,7 @@ function cmd_get_window_caption(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(caption) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(caption) }
     end
 
     return { success = true, caption = caption or "" }
@@ -3522,7 +4866,7 @@ end
 function cmd_get_window_class_name(params)
     local handle = parseHandle(params.handle)
     if not handle then
-        return { success = false, error = "Invalid handle" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Invalid handle" }
     end
 
     local ok, cls = pcall(function()
@@ -3530,7 +4874,7 @@ function cmd_get_window_class_name(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(cls) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(cls) }
     end
 
     return { success = true, class_name = cls or "" }
@@ -3539,7 +4883,7 @@ end
 function cmd_get_window_process_id(params)
     local handle = parseHandle(params.handle)
     if not handle then
-        return { success = false, error = "Invalid handle" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Invalid handle" }
     end
 
     local ok, pid = pcall(function()
@@ -3547,16 +4891,18 @@ function cmd_get_window_process_id(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(pid) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(pid) }
     end
 
     return { success = true, process_id = pid }
 end
 
 function cmd_send_window_message(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Sending window messages")
+    if blocked then return blocked end
     local handle = parseHandle(params.handle)
     if not handle then
-        return { success = false, error = "Invalid handle" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Invalid handle" }
     end
 
     local msg    = params.msg    or 0
@@ -3568,7 +4914,7 @@ function cmd_send_window_message(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(result) }
     end
 
     return { success = true, result = result or 0 }
@@ -3576,9 +4922,11 @@ end
 
 -- Modal dialog — blocks the CE main thread until the user clicks OK.
 function cmd_show_message(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal dialogs")
+    if blocked then return blocked end
     local message = params.message
     if not message then
-        return { success = false, error = "message is required" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "message is required" }
     end
 
     local ok, err = pcall(function()
@@ -3586,7 +4934,7 @@ function cmd_show_message(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(err) }
     end
 
     return { success = true }
@@ -3594,6 +4942,8 @@ end
 
 -- Modal dialog — blocks until the user submits or cancels.
 function cmd_input_query(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal input dialogs")
+    if blocked then return blocked end
     local caption = params.caption or ""
     local prompt  = params.prompt  or ""
     local default = params.default or ""
@@ -3603,7 +4953,7 @@ function cmd_input_query(params)
     end)
 
     if not ok then
-        return { success = false, error = tostring(value) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(value) }
     end
 
     -- inputQuery returns nil on cancel (CE contract)
@@ -3616,12 +4966,14 @@ end
 
 -- Modal dialog — blocks until the user selects an item or cancels.
 function cmd_show_selection_list(params)
+    local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal selection dialogs")
+    if blocked then return blocked end
     local caption = params.caption or ""
     local prompt  = params.prompt  or ""
     local options = params.options
 
     if type(options) ~= "table" then
-        return { success = false, error = "options must be a list of strings" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "options must be a list of strings" }
     end
 
     local sl = createStringlist()
@@ -3636,7 +4988,7 @@ function cmd_show_selection_list(params)
     sl.destroy()
 
     if not ok then
-        return { success = false, error = tostring(idx) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(idx) }
     end
 
     if idx == nil or idx < 0 then
@@ -3661,14 +5013,7 @@ end
 -- Persistent scan state (Unit 15)
 serverState.persistent_scans = serverState.persistent_scans or {}
 
--- Helper: NO_PROCESS guard used by all Unit-15 commands
-local function requireProcess()
-    local pid = getOpenedProcessID()
-    if not pid or pid == 0 then
-        return false, { success = false, error = "No process attached", error_code = "NO_PROCESS" }
-    end
-    return true, nil
-end
+-- requireProcess() is shared from UNIT-05 (returns ok, err).
 
 -- Helper: map human-readable var-type string to CE constant
 local function resolveVarType(vtype)
@@ -3751,24 +5096,49 @@ function cmd_aob_scan_module(params)
     end
 
     local modEnd = modBase + modSize
+    local limit = math.max(1, math.min(tonumber(params.limit) or 1000, 10000))
 
-    local results
-    local scanOk, scanMsg = pcall(function() results = AOBScan(pattern, protection) end)
-    if not scanOk then
-        return { success = false, error = "AOBScan failed: " .. tostring(scanMsg), error_code = "SCAN_ERROR" }
-    end
-
+    -- Prefer bounded MemScan restricted to [modBase, modEnd] instead of scanning the entire process
     local addresses = {}
-    if results and results.Count > 0 then
-        for i = 0, results.Count - 1 do
-            local addrStr = results.getString(i)
-            local addr    = tonumber(addrStr, 16)
-            if addr and addr >= modBase and addr < modEnd then
-                table.insert(addresses, "0x" .. addrStr)
+    local msOk, msErr = pcall(function()
+        local ms = createMemScan()
+        ms.firstScan(soExactValue, vtByteArray, rtRounded, pattern, nil,
+                     modBase, modEnd, protection, fsmNotAligned, "1",
+                     true, false, false, false)
+        ms.waitTillDone()
+        local fl = createFoundList(ms)
+        fl.initialize()
+        local total = fl.getCount()
+        for i = 0, math.min(total - 1, limit - 1) do
+            local addrStr = fl.getAddress(i)
+            if addrStr then
+                if not addrStr:match("^0[xX]") then addrStr = "0x" .. addrStr end
+                addresses[#addresses + 1] = addrStr
             end
         end
+        pcall(function() fl.destroy() end)
+        pcall(function() ms.destroy() end)
+    end)
+
+    if not msOk then
+        -- Fallback to AOBScan + range filter if createMemScan fails
+        local results
+        local scanOk, scanMsg = pcall(function() results = AOBScan(pattern, protection) end)
+        if not scanOk then
+            return { success = false, error = "AOBScan failed: " .. tostring(scanMsg) .. " (MemScan: " .. tostring(msErr) .. ")", error_code = "SCAN_ERROR" }
+        end
+        if results and results.Count > 0 then
+            for i = 0, results.Count - 1 do
+                if #addresses >= limit then break end
+                local addrStr = results.getString(i)
+                local addr    = tonumber(addrStr, 16)
+                if addr and addr >= modBase and addr < modEnd then
+                    table.insert(addresses, "0x" .. addrStr)
+                end
+            end
+        end
+        if results then pcall(function() results.destroy() end) end
     end
-    if results then pcall(function() results.destroy() end) end
 
     return {
         success     = true,
@@ -3813,6 +5183,14 @@ function cmd_pointer_rescan(params)
 
     if not value then
         return { success = false, error = "No value provided", error_code = "INVALID_PARAMS" }
+    end
+
+    if type(pointerRescan) ~= "function" then
+        return {
+            success = false,
+            error = "pointerRescan is not exposed by this Cheat Engine Lua runtime. Use validate_pointer_chains instead.",
+            error_code = "CE_API_UNAVAILABLE"
+        }
     end
 
     local rescanOk, rescanMsg = pcall(function()
@@ -3990,8 +5368,8 @@ end
 
 function cmd_persistent_scan_get_results(params)
     local name   = params.name
-    local offset = params.offset or 0
-    local limit  = params.limit  or 100
+    local offset = math.max(0, tonumber(params.offset) or 0)
+    local limit  = math.max(1, math.min(tonumber(params.limit) or 100, 10000))
 
     if not name then return { success = false, error = "No name provided", error_code = "INVALID_PARAMS" } end
 
@@ -4044,6 +5422,7 @@ function cmd_persistent_scan_get_results(params)
         total     = total,
         offset    = offset,
         limit     = limit,
+        returned  = #results,
         results   = results
     }
 end
@@ -4070,37 +5449,35 @@ end
 -- ============================================================================
 -- COMMAND HANDLERS - MEMORY OPERATIONS (Unit 14)
 -- ============================================================================
-
-local function sanitizeFilename(f)
-    if type(f) ~= "string" or f:find("%.%.") then return nil, "Invalid filename" end
-    return f, nil
-end
+-- sanitizeFilename() is shared from UNIT-05.
 
 function cmd_copy_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory copying")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local src = params.source
     local size = params.size
     local dest = params.dest  -- may be nil
     local method = params.method or 0
 
-    if not src then return { success = false, error = "Missing source address" } end
-    if not size or size <= 0 then return { success = false, error = "Missing or invalid size" } end
+    if not src then return { success = false, error_code = "INVALID_PARAMS", error = "Missing source address" } end
+    if not size or size <= 0 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing or invalid size" } end
 
     if type(src) == "string" then src = getAddressSafe(src) end
-    if not src then return { success = false, error = "Invalid source address" } end
+    if not src then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid source address" } end
 
     local destAddr = nil
     if dest ~= nil then
         if type(dest) == "string" then destAddr = getAddressSafe(dest)
         else destAddr = dest end
-        if not destAddr then return { success = false, error = "Invalid dest address" } end
+        if not destAddr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid dest address" } end
     end
 
     local ok, result = pcall(copyMemory, src, size, destAddr, method)
     if not ok or not result then
-        return { success = false, error = "copyMemory failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "copyMemory failed: " .. tostring(result) }
     end
 
     return { success = true, dest_address = toHex(result), size = size }
@@ -4108,25 +5485,25 @@ end
 
 function cmd_compare_memory(params)
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local addr1 = params.addr1
     local addr2 = params.addr2
     local size = params.size
     local method = params.method or 0
 
-    if not addr1 then return { success = false, error = "Missing addr1" } end
-    if not addr2 then return { success = false, error = "Missing addr2" } end
-    if not size or size <= 0 then return { success = false, error = "Missing or invalid size" } end
+    if not addr1 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing addr1" } end
+    if not addr2 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing addr2" } end
+    if not size or size <= 0 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing or invalid size" } end
 
     if type(addr1) == "string" then addr1 = getAddressSafe(addr1) end
     if type(addr2) == "string" then addr2 = getAddressSafe(addr2) end
-    if not addr1 then return { success = false, error = "Invalid addr1" } end
-    if not addr2 then return { success = false, error = "Invalid addr2" } end
+    if not addr1 then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid addr1" } end
+    if not addr2 then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid addr2" } end
 
     local ok, r1, r2 = pcall(compareMemory, addr1, addr2, size, method)
     if not ok then
-        return { success = false, error = "compareMemory failed: " .. tostring(r1) }
+        return { success = false, error_code = "CE_API_ERROR", error = "compareMemory failed: " .. tostring(r1) }
     end
 
     if r1 == true then
@@ -4137,48 +5514,52 @@ function cmd_compare_memory(params)
 end
 
 function cmd_write_region_to_file(params)
+    local blocked = _checkSecurity("allow_fs_write", "CE_MCP_ALLOW_FS_WRITE", "Writing memory regions to disk")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local addr = params.address
     local size = params.size
     local filename = params.filename
 
-    local sanitized, err = sanitizeFilename(filename)
-    if not sanitized then return { success = false, error = err } end
+    local sanitized, err = sanitizeFilename(filename, true)
+    if not sanitized then return { success = false, error = err, error_code = "INVALID_PARAMS" } end
 
-    if not addr then return { success = false, error = "Missing address" } end
-    if not size or size <= 0 then return { success = false, error = "Missing or invalid size" } end
+    if not addr then return { success = false, error = "Missing address", error_code = "INVALID_PARAMS" } end
+    if not size or size <= 0 then return { success = false, error = "Missing or invalid size", error_code = "INVALID_PARAMS" } end
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_ADDRESS" } end
 
     local ok, bytes_written = pcall(writeRegionToFile, sanitized, addr, size)
     if not ok then
-        return { success = false, error = "writeRegionToFile failed: " .. tostring(bytes_written) }
+        return { success = false, error = "writeRegionToFile failed: " .. tostring(bytes_written), error_code = "INTERNAL_ERROR" }
     end
 
     return { success = true, bytes_written = bytes_written or 0, filename = sanitized }
 end
 
 function cmd_read_region_from_file(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Writing file contents into process memory")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local filename = params.filename
     local destination = params.destination
 
-    local sanitized, err = sanitizeFilename(filename)
-    if not sanitized then return { success = false, error = err } end
+    local sanitized, err = sanitizeFilename(filename, true)
+    if not sanitized then return { success = false, error = err, error_code = "INVALID_PARAMS" } end
 
-    if not destination then return { success = false, error = "Missing destination address" } end
+    if not destination then return { success = false, error_code = "INVALID_PARAMS", error = "Missing destination address" } end
 
     if type(destination) == "string" then destination = getAddressSafe(destination) end
-    if not destination then return { success = false, error = "Invalid destination address" } end
+    if not destination then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid destination address" } end
 
     local ok, bytes_read = pcall(readRegionFromFile, sanitized, destination)
     if not ok then
-        return { success = false, error = "readRegionFromFile failed: " .. tostring(bytes_read) }
+        return { success = false, error_code = "CE_API_ERROR", error = "readRegionFromFile failed: " .. tostring(bytes_read) }
     end
 
     return { success = true, bytes_read = bytes_read or 0 }
@@ -4186,20 +5567,20 @@ end
 
 function cmd_md5_memory(params)
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local addr = params.address
     local size = params.size
 
-    if not addr then return { success = false, error = "Missing address" } end
-    if not size or size <= 0 then return { success = false, error = "Missing or invalid size" } end
+    if not addr then return { success = false, error_code = "INVALID_PARAMS", error = "Missing address" } end
+    if not size or size <= 0 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing or invalid size" } end
 
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local ok, result = pcall(md5memory, addr, size)
     if not ok or not result then
-        return { success = false, error = "md5memory failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "md5memory failed: " .. tostring(result) }
     end
 
     return { success = true, md5 = tostring(result) }
@@ -4209,48 +5590,52 @@ function cmd_md5_file(params)
     local filename = params.filename
 
     local sanitized, err = sanitizeFilename(filename)
-    if not sanitized then return { success = false, error = err } end
+    if not sanitized then return { success = false, error_code = "INVALID_PARAMS", error = err } end
 
     local ok, result = pcall(md5file, sanitized)
     if not ok or not result then
-        return { success = false, error = "md5file failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "md5file failed: " .. tostring(result) }
     end
 
     return { success = true, md5 = tostring(result) }
 end
 
 function cmd_create_section(params)
+    local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Creating kernel memory sections")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local size = params.size
-    if not size or size <= 0 then return { success = false, error = "Missing or invalid size" } end
+    if not size or size <= 0 then return { success = false, error_code = "INVALID_PARAMS", error = "Missing or invalid size" } end
 
     local ok, handle = pcall(createSection, size)
     if not ok or not handle then
-        return { success = false, error = "createSection failed: " .. tostring(handle) }
+        return { success = false, error_code = "CE_API_ERROR", error = "createSection failed: " .. tostring(handle) }
     end
 
     return { success = true, handle = toHex(handle) }
 end
 
 function cmd_map_view_of_section(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Mapping memory sections")
+    if blocked then return blocked end
     local pid = getOpenedProcessID()
-    if not pid or pid == 0 then return { success = false, error = "No process attached" } end
+    if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local handle = params.handle
     local address = params.address  -- optional preferred base
 
-    if not handle then return { success = false, error = "Missing handle" } end
+    if not handle then return { success = false, error = "Missing handle", error_code = "INVALID_PARAMS" } end
 
-    if type(handle) == "string" then handle = tonumber(handle, 16) end
-    if not handle then return { success = false, error = "Invalid handle" } end
+    handle = parseHexOrInt(handle)
+    if not handle then return { success = false, error = "Invalid handle", error_code = "INVALID_PARAMS" } end
 
     local prefAddr = nil
     if address ~= nil then
         if type(address) == "string" then prefAddr = getAddressSafe(address)
         else prefAddr = address end
-        if not prefAddr then return { success = false, error = "Invalid address" } end
+        if not prefAddr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
     end
 
     local ok, mapped
@@ -4261,7 +5646,7 @@ function cmd_map_view_of_section(params)
     end
 
     if not ok or not mapped then
-        return { success = false, error = "mapViewOfSection failed: " .. tostring(mapped) }
+        return { success = false, error_code = "CE_API_ERROR", error = "mapViewOfSection failed: " .. tostring(mapped) }
     end
 
     return { success = true, mapped_address = toHex(mapped) }
@@ -4273,16 +5658,11 @@ end
 -- ============================================================================
 -- ASSEMBLY & COMPILATION TOOLS (Unit 13)
 -- ============================================================================
-
--- Helper: check process is attached (for tools that need a target process address)
-local function requireProcess()
-    if (getOpenedProcessID() or 0) == 0 then
-        return false, { success = false, error = "No process attached", error_code = "NO_PROCESS" }
-    end
-    return true, nil
-end
+-- requireProcess() is shared from UNIT-05.
 -- >>> BEGIN UNIT-12 Symbol Management <<<
 function cmd_register_symbol(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Registering symbols")
+    if blocked then return blocked end
     local name = params.name
     local address = params.address
     local do_not_save = params.do_not_save
@@ -4308,6 +5688,8 @@ function cmd_register_symbol(params)
 end
 
 function cmd_unregister_symbol(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Unregistering symbols")
+    if blocked then return blocked end
     local name = params.name
     if type(name) ~= "string" or name == "" then
         return { success = false, error = "Parameter 'name' must be a non-empty string", error_code = "INVALID_PARAMS" }
@@ -4343,6 +5725,8 @@ function cmd_enum_registered_symbols(params)
 end
 
 function cmd_delete_all_registered_symbols(params)
+    local blocked = _checkSecurity("allow_table_modify", "CE_MCP_ALLOW_TABLE_MODIFY", "Deleting registered symbols")
+    if blocked then return blocked end
     -- Count before deleting (CE returns no count from deleteAllRegisteredSymbols)
     local countOk, symResult = pcall(enumRegisteredSymbols)
     local deletedCount = 0
@@ -4459,23 +5843,23 @@ function cmd_assemble_instruction(params)
     local skipRangeCheck = params.skip_range_check or false
 
     if not line or line == "" then
-        return { success = false, error = "No instruction line provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "No instruction line provided" }
     end
 
     if type(address) == "string" then address = getAddressSafe(address) end
     if address == nil and params.address ~= nil then
-        return { success = false, error = "Invalid address: " .. tostring(params.address) }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address: " .. tostring(params.address) }
     end
 
     -- assemble() accepts nil address; it skips relative-offset resolution in that case
     local asmOk, result = pcall(assemble, line, address, preference, skipRangeCheck)
 
     if not asmOk then
-        return { success = false, error = "assemble() raised error: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "assemble() raised error: " .. tostring(result) }
     end
 
     if not result then
-        return { success = false, error = "assemble() returned nil (invalid instruction or address)" }
+        return { success = false, error_code = "CE_API_ERROR", error = "assemble() returned nil (invalid instruction or address)" }
     end
 
     local bytes = {}
@@ -4491,13 +5875,18 @@ function cmd_auto_assemble_check(params)
     local targetSelf = params.target_self or false
 
     if not script or script == "" then
-        return { success = false, error = "No script provided" }
+        return { success = false, error = "No script provided", error_code = "INVALID_PARAMS" }
     end
+
+    -- autoAssembleCheck executes embedded {$lua} / LuaCall blocks during syntax validation,
+    -- so enforce the same allow_lua_exec gate as cmd_auto_assemble.
+    local luaBlocked = _checkEmbeddedLuaSecurity(script)
+    if luaBlocked then return luaBlocked end
 
     local checkOk, valid, errMsg = pcall(autoAssembleCheck, script, enable, targetSelf)
 
     if not checkOk then
-        return { success = false, valid = false, errors = { tostring(valid) } }
+        return { success=false, valid=false, errors={tostring(valid)}, error=tostring(valid), error_code="CE_API_ERROR" }
     end
 
     if valid then
@@ -4510,6 +5899,8 @@ function cmd_auto_assemble_check(params)
 end
 
 function cmd_compile_c_code(params)
+    local blocked = _checkSecurity("allow_injection", "CE_MCP_ALLOW_INJECTION", "C code compilation")
+    if blocked then return blocked end
     -- No NO_PROCESS guard: pure compilation without an address doesn't require a target process
     local source = params.source
     local address = params.address
@@ -4517,7 +5908,7 @@ function cmd_compile_c_code(params)
     local kernelMode = params.kernelmode or false
 
     if not source or source == "" then
-        return { success = false, error = "No source code provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "No source code provided" }
     end
 
     if type(compile) ~= "function" then
@@ -4526,22 +5917,22 @@ function cmd_compile_c_code(params)
 
     if type(address) == "string" then address = getAddressSafe(address) end
     if address == nil and params.address ~= nil then
-        return { success = false, error = "Invalid address: " .. tostring(params.address) }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address: " .. tostring(params.address) }
     end
 
     local compOk, symbols, errMsg = pcall(compile, source, address, targetSelf, kernelMode, false)
 
     if not compOk then
-        return { success = false, symbols = {}, errors = { tostring(symbols) } }
+        return { success = false, symbols = asJsonObject({}), errors = { tostring(symbols) } }
     end
 
     if not symbols then
         local errors = {}
         if errMsg then table.insert(errors, tostring(errMsg)) end
-        return { success = false, symbols = {}, errors = errors }
+        return { success = false, symbols = asJsonObject({}), errors = errors }
     end
 
-    local symResult = {}
+    local symResult = asJsonObject({})
     for name, addr in pairs(symbols) do
         symResult[tostring(name)] = toHex(addr)
     end
@@ -4550,12 +5941,14 @@ function cmd_compile_c_code(params)
 end
 
 function cmd_compile_cs_code(params)
+    local blocked = _checkSecurity("allow_injection", "CE_MCP_ALLOW_INJECTION", "C# code compilation")
+    if blocked then return blocked end
     local source = params.source
     local references = params.references or {}
     local coreAssembly = params.core_assembly
 
     if not source or source == "" then
-        return { success = false, error = "No source code provided" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "No source code provided" }
     end
 
     if type(compileCS) ~= "function" then
@@ -4566,11 +5959,11 @@ function cmd_compile_cs_code(params)
     local csOk, result = pcall(compileCS, source, references, coreAssembly)
 
     if not csOk then
-        return { success = false, assembly_handle = nil, error = tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", assembly_handle = nil, error = tostring(result) }
     end
 
     if not result then
-        return { success = false, assembly_handle = nil, error = "compileCS returned nil" }
+        return { success = false, error_code = "CE_API_ERROR", assembly_handle = nil, error = "compileCS returned nil" }
     end
 
     return { success = true, assembly_handle = tostring(result) }
@@ -4584,26 +5977,27 @@ function cmd_generate_api_hook_script(params)
     local targetAddress = params.target_address
     local codeToExecute = params.code_to_execute or ""
 
-    if not address then return { success = false, error = "No address provided" } end
-    if not targetAddress then return { success = false, error = "No target_address provided" } end
+    if not address then return { success = false, error_code = "INVALID_PARAMS", error = "No address provided" } end
+    if not targetAddress then return { success = false, error_code = "INVALID_PARAMS", error = "No target_address provided" } end
 
     if type(address) == "string" then address = getAddressSafe(address) end
     if type(targetAddress) == "string" then targetAddress = getAddressSafe(targetAddress) end
 
-    if not address then return { success = false, error = "Invalid address: " .. tostring(params.address) } end
-    if not targetAddress then return { success = false, error = "Invalid target_address: " .. tostring(params.target_address) } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address: " .. tostring(params.address) } end
+    if not targetAddress then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid target_address: " .. tostring(params.target_address) } end
 
-    -- CE signature: generateAPIHookScript(address, addresstojumpto, addresstogetnewcalladdress OPT, ext OPT, targetself OPT)
-    -- code_to_execute maps to ext (4th param); 3rd param (new-call-address) is unused here
+    -- CE signature: generateAPIHookScript(address:string, addresstojumpto:string, addresstogetnewcalladdress OPT, ext OPT, targetself OPT)
+    -- Pass hex strings via toHex() so Lua doesn't coerce integer addresses to decimal strings
+    -- (which CE AutoAssembler would misinterpret as hexadecimal!).
     local ext = codeToExecute ~= "" and codeToExecute or nil
-    local genOk, result = pcall(generateAPIHookScript, address, targetAddress, nil, ext)
+    local genOk, result = pcall(generateAPIHookScript, toHex(address), toHex(targetAddress), nil, ext)
 
     if not genOk then
-        return { success = false, error = "generateAPIHookScript failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "generateAPIHookScript failed: " .. tostring(result) }
     end
 
     if not result then
-        return { success = false, error = "generateAPIHookScript returned nil" }
+        return { success = false, error_code = "CE_API_ERROR", error = "generateAPIHookScript returned nil" }
     end
 
     return { success = true, script = tostring(result) }
@@ -4614,25 +6008,25 @@ function cmd_generate_code_injection_script(params)
     if not ok then return err end
 
     local address = params.address
-    if not address then return { success = false, error = "No address provided" } end
+    if not address then return { success = false, error_code = "INVALID_PARAMS", error = "No address provided" } end
 
     if type(address) == "string" then address = getAddressSafe(address) end
-    if not address then return { success = false, error = "Invalid address: " .. tostring(params.address) } end
+    if not address then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address: " .. tostring(params.address) } end
 
-    -- generateCodeInjectionScript(script: TStrings, address, farjmp) mutates TStrings in-place
+    -- generateCodeInjectionScript(script: TStrings, address: string, farjmp) mutates TStrings in-place
     local sl = createStringlist()
-    local genOk, genErr = pcall(generateCodeInjectionScript, sl, address)
+    local genOk, genErr = pcall(generateCodeInjectionScript, sl, toHex(address))
 
     if not genOk then
         sl.destroy()
-        return { success = false, error = "generateCodeInjectionScript failed: " .. tostring(genErr) }
+        return { success = false, error_code = "CE_API_ERROR", error = "generateCodeInjectionScript failed: " .. tostring(genErr) }
     end
 
     local script = sl.Text
     sl.destroy()
 
     if not script or script == "" then
-        return { success = false, error = "generateCodeInjectionScript produced empty script" }
+        return { success = false, error_code = "CE_API_ERROR", error = "generateCodeInjectionScript produced empty script" }
     end
 
     return { success = true, script = script }
@@ -4674,8 +6068,8 @@ function cmd_debug_get_context(params)
         for i = 0, maxXmm do
             local xmmOk, xmmPtr = pcall(debug_getXMMPointer, i)
             if xmmOk and xmmPtr then
-                local rawBytes = readBytes(xmmPtr, 16, true)
-                if rawBytes then
+                local rawOk, rawBytes = pcall(readBytesLocal, xmmPtr, 16, true)
+                if rawOk and rawBytes then
                     local parts = {}
                     for _, b in ipairs(rawBytes) do
                         parts[#parts + 1] = string.format("%02X", b)
@@ -4696,6 +6090,8 @@ function cmd_debug_get_context(params)
 end
 
 function cmd_debug_set_context(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Modifying thread register context")
+    if blocked then return blocked end
     local registers = params.registers
     if type(registers) ~= "table" then
         return { success = false, error = "registers must be an object/dict", error_code = "INVALID_PARAMS" }
@@ -4775,6 +6171,16 @@ function cmd_debug_get_last_branch_record(params)
         return { success = false, error = "debug_getLastBranchRecord failed: " .. tostring(record), error_code = "CE_API_ERROR" }
     end
 
+    if type(record) == "number" then
+        return {
+            success = true,
+            index   = index,
+            value   = toHex(record),
+            from    = toHex(record),
+            to      = nil,
+        }
+    end
+
     if type(record) ~= "table" then
         return { success = false, error = "Unexpected return from debug_getLastBranchRecord: " .. tostring(record), error_code = "CE_API_ERROR" }
     end
@@ -4788,83 +6194,18 @@ function cmd_debug_get_last_branch_record(params)
 end
 
 function cmd_debug_set_breakpoint_for_thread(params)
-    local threadId = params.thread_id
-    local addr     = params.address
-    local size     = params.size    or 1
-    local trigger  = params.trigger or "execute"
-
-    if not threadId then return { success = false, error = "thread_id is required", error_code = "INVALID_PARAMS" } end
-
-    local ok, err = u11_guard()
-    if not ok then return err end
-
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_PARAMS" } end
-
-    local bpTrigger
-    if trigger == "write" then
-        bpTrigger = bptWrite
-    elseif trigger == "read" or trigger == "access" then
-        bpTrigger = bptAccess
-    else
-        bpTrigger = bptExecute
-    end
-
-    local bpHandle = "thread_" .. tostring(threadId) .. "_" .. toHex(addr)
-    serverState.breakpoint_hits[bpHandle] = {}
-
-    local setOk, setErr = pcall(debug_setBreakpointForThread, threadId, addr, size, bpTrigger, bpmDebugRegister, function()
-        table.insert(serverState.breakpoint_hits[bpHandle], {
-            handle    = bpHandle,
-            thread_id = threadId,
-            address   = toHex(addr),
-            timestamp = os.time(),
-            registers = captureRegisters(),
-        })
-        debug_continueFromBreakpoint(co_run)
-        return 1
-    end)
-
-    if not setOk then
-        serverState.breakpoint_hits[bpHandle] = nil
-        return { success = false, error = "debug_setBreakpointForThread failed: " .. tostring(setErr), error_code = "CE_API_ERROR" }
-    end
-
-    serverState.breakpoints[bpHandle] = { address = addr, type = "thread_bp", thread_id = threadId }
-
-    return {
-        success   = true,
-        bp_handle = bpHandle,
-        thread_id = threadId,
-        address   = toHex(addr),
-        trigger   = trigger,
-        size      = size,
-    }
+    return ops.breakpoint(params,"thread_bp")
 end
 
 function cmd_debug_remove_breakpoint_for_thread(params)
-    local threadId = params.thread_id
-    local addr     = params.address
-
-    if not threadId then return { success = false, error = "thread_id is required", error_code = "INVALID_PARAMS" } end
-
-    local ok, err = u11_guard()
-    if not ok then return err end
-
-    if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address", error_code = "INVALID_PARAMS" } end
-
-    -- CE has no dedicated per-thread remove; debug_removeBreakpoint by address is the supported path
-    local remOk, remErr = pcall(debug_removeBreakpoint, addr)
-    if not remOk then
-        return { success = false, error = "debug_removeBreakpoint failed: " .. tostring(remErr), error_code = "CE_API_ERROR" }
-    end
-
-    local bpHandle = "thread_" .. tostring(threadId) .. "_" .. toHex(addr)
-    serverState.breakpoints[bpHandle]     = nil
-    serverState.breakpoint_hits[bpHandle] = nil
-
-    return { success = true, thread_id = threadId, address = toHex(addr) }
+    local addr=ops.address(params.address)
+    if not addr or not params.thread_id then return ops.invalid("Expected thread_id and address") end
+    local id="thread_"..tostring(params.thread_id).."_"..toHex(addr)
+    local bp=serverState.breakpoints[id]
+    if not bp or bp.thread_id~=params.thread_id then return ops.failure("NOT_FOUND","No owned thread breakpoint") end
+    local r=cmd_remove_breakpoint({id=id})
+    r.address,r.thread_id=toHex(addr),params.thread_id
+    return r
 end
 
 -- >>> END UNIT-11 <<<
@@ -4903,13 +6244,13 @@ local DEBUGGER_INTERFACE_CURRENT_NAME = {
 function cmd_debug_process(params)
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
     local iface = params.interface or 0
     if type(iface) ~= "number" then iface = tonumber(iface) or 0 end
     local ok, err = pcall(debugProcess, iface)
     if not ok then
-        return { success = false, error = tostring(err) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(err) }
     end
     return {
         success = true,
@@ -4921,7 +6262,7 @@ end
 function cmd_debug_is_debugging(params)
     local ok, result = pcall(debug_isDebugging)
     if not ok then
-        return { success = false, error = tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(result) }
     end
     return { success = true, is_debugging = result == true }
 end
@@ -4929,7 +6270,7 @@ end
 function cmd_debug_get_current_debugger_interface(params)
     local ok, iface = pcall(debug_getCurrentDebuggerInterface)
     if not ok then
-        return { success = false, error = tostring(iface) }
+        return { success = false, error_code = "CE_API_ERROR", error = tostring(iface) }
     end
     local ifaceName = iface ~= nil
         and (DEBUGGER_INTERFACE_CURRENT_NAME[iface] or ("unknown_" .. tostring(iface)))
@@ -4945,7 +6286,7 @@ end
 local function requireDebugger()
     local ok, isDbg = pcall(debug_isDebugging)
     if not ok or not isDbg then
-        return { success = false, error = "Debugger is not attached" }
+        return { success = false, error_code = "NOT_FOUND", error = "Debugger is not attached" }
     end
 end
 
@@ -4953,23 +6294,25 @@ end
 local function callWithProcessGuard(fn)
     local pid = getOpenedProcessID()
     if not pid or pid == 0 then
-        return { success = false, error = "No process attached" }
+        return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
     local ok, err = pcall(fn)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
 function cmd_debug_break_thread(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Breaking target thread")
+    if blocked then return blocked end
     local guard = requireDebugger()
     if guard then return guard end
     local tid = params.thread_id
     if type(tid) ~= "number" then tid = tonumber(tid) end
     if not tid then
-        return { success = false, error = "Missing required param: thread_id" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Missing required param: thread_id" }
     end
     local ok, err = pcall(debug_breakThread, tid)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
@@ -4986,20 +6329,24 @@ function cmd_debug_continue(params)
     elseif method == "step_over" then
         ceMethod = co_stepover
     else
-        return { success = false, error = "Unknown method: " .. tostring(method) .. ". Valid: run, step_into, step_over" }
+        return { success = false, error_code = "INVALID_PARAMS", error = "Unknown method: " .. tostring(method) .. ". Valid: run, step_into, step_over" }
     end
     local ok, err = pcall(debug_continueFromBreakpoint, ceMethod)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
     return { success = true }
 end
 
 function cmd_debug_detach(params)
     local ok, result = pcall(detachIfPossible)
-    if not ok then return { success = false, error = tostring(result) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(result) } end
     return { success = true, detached = result == true }
 end
 
-function cmd_pause_process(params)   return callWithProcessGuard(pause)   end
+function cmd_pause_process(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Pausing target process")
+    if blocked then return blocked end
+    return callWithProcessGuard(pause)
+end
 function cmd_unpause_process(params) return callWithProcessGuard(unpause) end
 
 -- >>> END UNIT-10 <<<
@@ -5011,26 +6358,31 @@ function cmd_unpause_process(params) return callWithProcessGuard(unpause) end
 -- Lua 5.1 compat: 'unpack' moved to 'table.unpack' in Lua 5.2+
 local unpack = unpack or table.unpack
 
-local function requireProcess()
-    local pid = getOpenedProcessID()
-    return pid and pid > 0
+local function _checkInjectionAllowed()
+    return _checkSecurity("allow_injection", "CE_MCP_ALLOW_INJECTION", "Code injection/execution")
 end
 
 function cmd_inject_dll(params)
-    if not requireProcess() then return { success = false, error = "No process attached" } end
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
+    local okProc, errProc = requireProcess()
+    if not okProc then return errProc end
     local filepath = params.filepath
-    if not filepath then return { success = false, error = "No filepath provided" } end
+    if not filepath then return { success = false, error_code = "INVALID_PARAMS", error = "No filepath provided" } end
     local skip = params.skip_symbol_reload or false
 
     local ok, result = pcall(injectDLL, filepath, skip)
     if not ok then
-        return { success = false, error = "injectDLL failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "injectDLL failed: " .. tostring(result) }
     end
     return { success = result == true }
 end
 
 function cmd_inject_dotnet_dll(params)
-    if not requireProcess() then return { success = false, error = "No process attached" } end
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
+    local okProc, errProc = requireProcess()
+    if not okProc then return errProc end
     local dllpath    = params.filepath
     local className  = params.class_name
     local methodName = params.method_name
@@ -5038,22 +6390,25 @@ function cmd_inject_dotnet_dll(params)
     local timeout    = params.timeout
     if timeout == nil then timeout = -1 end
 
-    if not dllpath    then return { success = false, error = "No filepath provided" } end
-    if not className  then return { success = false, error = "No class_name provided" } end
-    if not methodName then return { success = false, error = "No method_name provided" } end
+    if not dllpath    then return { success = false, error_code = "INVALID_PARAMS", error = "No filepath provided" } end
+    if not className  then return { success = false, error_code = "INVALID_PARAMS", error = "No class_name provided" } end
+    if not methodName then return { success = false, error_code = "INVALID_PARAMS", error = "No method_name provided" } end
 
     local ok, result = pcall(injectDotNetDLL, dllpath, className, methodName, param, timeout)
     if not ok then
-        return { success = false, error = "injectDotNetDLL failed: " .. tostring(result) }
+        return { success = false, error_code = "CE_API_ERROR", error = "injectDotNetDLL failed: " .. tostring(result) }
     end
     return { success = true, result = result }
 end
 
 function cmd_execute_code(params)
-    if not requireProcess() then return { success = false, error = "No process attached" } end
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
+    local okProc, errProc = requireProcess()
+    if not okProc then return errProc end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local param   = params.param   or 0
     local timeout = params.timeout
@@ -5061,16 +6416,19 @@ function cmd_execute_code(params)
 
     local ok, retval = pcall(executeCode, addr, param, timeout)
     if not ok then
-        return { success = false, error = "executeCode failed: " .. tostring(retval) }
+        return { success = false, error_code = "CE_API_ERROR", error = "executeCode failed: " .. tostring(retval) }
     end
     return { success = true, return_value = retval }
 end
 
 function cmd_execute_code_ex(params)
-    if not requireProcess() then return { success = false, error = "No process attached" } end
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
+    local okProc, errProc = requireProcess()
+    if not okProc then return errProc end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local callMethod = params.call_method or 0
     local timeout    = params.timeout
@@ -5079,16 +6437,19 @@ function cmd_execute_code_ex(params)
 
     local ok, retval = pcall(executeCodeEx, callMethod, timeout, addr, unpack(args))
     if not ok then
-        return { success = false, error = "executeCodeEx failed: " .. tostring(retval) }
+        return { success = false, error_code = "CE_API_ERROR", error = "executeCodeEx failed: " .. tostring(retval) }
     end
     return { success = true, return_value = retval }
 end
 
 function cmd_execute_method(params)
-    if not requireProcess() then return { success = false, error = "No process attached" } end
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
+    local okProc, errProc = requireProcess()
+    if not okProc then return errProc end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local instance = params.instance
     if type(instance) == "string" then instance = getAddressSafe(instance) end
@@ -5100,38 +6461,42 @@ function cmd_execute_method(params)
 
     local ok, retval = pcall(executeMethod, callMethod, timeout, addr, instance, unpack(args))
     if not ok then
-        return { success = false, error = "executeMethod failed: " .. tostring(retval) }
+        return { success = false, error_code = "CE_API_ERROR", error = "executeMethod failed: " .. tostring(retval) }
     end
     return { success = true, return_value = retval }
 end
 
 -- No requireProcess() guard: runs in CE's own process, not the target.
 function cmd_execute_code_local(params)
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local param = params.param or 0
 
     local ok, retval = pcall(executeCodeLocal, addr, param)
     if not ok then
-        return { success = false, error = "executeCodeLocal failed: " .. tostring(retval) }
+        return { success = false, error_code = "CE_API_ERROR", error = "executeCodeLocal failed: " .. tostring(retval) }
     end
     return { success = true, return_value = retval }
 end
 
 -- No requireProcess() guard: runs in CE's own process, not the target.
 function cmd_execute_code_local_ex(params)
+    local blocked = _checkInjectionAllowed()
+    if blocked then return blocked end
     local addr = params.address
     if type(addr) == "string" then addr = getAddressSafe(addr) end
-    if not addr then return { success = false, error = "Invalid address" } end
+    if not addr then return { success = false, error_code = "INVALID_ADDRESS", error = "Invalid address" } end
 
     local callMethod = params.call_method or 0
     local args = params.args or {}
 
     local ok, retval = pcall(executeCodeLocalEx, callMethod, addr, unpack(args))
     if not ok then
-        return { success = false, error = "executeCodeLocalEx failed: " .. tostring(retval) }
+        return { success = false, error_code = "CE_API_ERROR", error = "executeCodeLocalEx failed: " .. tostring(retval) }
     end
     return { success = true, return_value = retval }
 end
@@ -5159,6 +6524,8 @@ local function protectionName(r, w, x)
 end
 
 function cmd_allocate_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory allocation")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5169,7 +6536,12 @@ function cmd_allocate_memory(params)
     end
 
     local baseAddr = params.base_address
-    if type(baseAddr) == "string" then baseAddr = getAddressSafe(baseAddr) end
+    if baseAddr ~= nil then
+        if type(baseAddr) == "string" then baseAddr = getAddressSafe(baseAddr) end
+        if not baseAddr then
+            return { success = false, error = "Invalid base_address: " .. tostring(params.base_address), error_code = "INVALID_ADDRESS" }
+        end
+    end
 
     local protStr = params.protection or "rwx"
     local protConst = PROT_CONSTANTS[protStr]
@@ -5189,6 +6561,8 @@ function cmd_allocate_memory(params)
 end
 
 function cmd_free_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Freeing memory")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5210,6 +6584,8 @@ function cmd_free_memory(params)
 end
 
 function cmd_allocate_shared_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Shared memory allocation")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5265,6 +6641,8 @@ function cmd_get_memory_protection(params)
 end
 
 function cmd_set_memory_protection(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Changing memory protection")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5293,6 +6671,8 @@ function cmd_set_memory_protection(params)
 end
 
 function cmd_full_access(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Changing memory protection")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5317,6 +6697,8 @@ function cmd_full_access(params)
 end
 
 function cmd_allocate_kernel_memory(params)
+    local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Kernel memory allocation")
+    if blocked then return blocked end
     if (getOpenedProcessID() or 0) == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5345,25 +6727,46 @@ end
 -- >>> BEGIN UNIT-07 Process Lifecycle <<<
 
 function cmd_open_process(params)
+    if ops.busy() then return ops.failure("BRIDGE_BUSY", "Release jobs and watches before attaching") end
     local target = params.process_id_or_name
-    if not target then return { success = false, error = "Missing process_id_or_name" } end
+    if not target or tostring(target) == "" then
+        return { success = false, error = "Missing process_id_or_name", error_code = "INVALID_PARAMS" }
+    end
 
     local numeric = tonumber(target)
+    local expectedPid = numeric
+    if not expectedPid and type(getProcessIDFromProcessName) == "function" then
+        local okLookup, foundPid = pcall(getProcessIDFromProcessName, tostring(target))
+        if okLookup and (not foundPid or foundPid == 0) then
+            return { success = false, error = "Process not found: " .. tostring(target), error_code = "NOT_FOUND" }
+        elseif okLookup and foundPid and foundPid > 0 then
+            expectedPid = foundPid
+        end
+    end
+
     local ok, err = pcall(openProcess, numeric or target)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error = tostring(err), error_code = "INTERNAL_ERROR" } end
 
     local ok2, pid = pcall(getOpenedProcessID)
     if not ok2 or not pid or pid == 0 then
-        return { success = false, error = "Process not found or could not be opened" }
+        return { success = false, error = "Process not found or could not be opened", error_code = "NOT_FOUND" }
+    end
+    if expectedPid and pid ~= expectedPid then
+        return {
+            success = false,
+            error = "Failed to open requested process '" .. tostring(target) .. "' (still attached to PID " .. tostring(pid) .. ")",
+            error_code = "PERMISSION_DENIED"
+        }
     end
 
+    ops.refreshTarget()
     local name = (process ~= "" and process) or tostring(target)
     return { success = true, process_id = pid, process_name = name }
 end
 
 function cmd_get_process_list(params)
     local ok, list = pcall(getProcesslist)
-    if not ok then return { success = false, error = tostring(list) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(list) } end
 
     local processes = {}
     if list then
@@ -5390,10 +6793,10 @@ end
 
 function cmd_get_processid_from_name(params)
     local name = params.name
-    if not name then return { success = false, error = "Missing name" } end
+    if not name then return { success = false, error_code = "INVALID_PARAMS", error = "Missing name" } end
 
     local ok, pid = pcall(getProcessIDFromProcessName, name)
-    if not ok then return { success = false, error = tostring(pid) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(pid) } end
     if not pid or pid == 0 then
         return { success = false, error = "Process not found", error_code = "NOT_FOUND" }
     end
@@ -5403,7 +6806,7 @@ end
 
 function cmd_get_foreground_process(params)
     local ok, pid = pcall(getForegroundProcess)
-    if not ok then return { success = false, error = tostring(pid) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(pid) } end
 
     local hwnd = 0
     local ok2, wh = pcall(getForegroundWindow)
@@ -5413,14 +6816,16 @@ function cmd_get_foreground_process(params)
 end
 
 function cmd_create_process(params)
+    local blocked = _checkSecurity("allow_shell", "CE_MCP_ALLOW_SHELL", "Process creation")
+    if blocked then return blocked end
     local path = params.path
-    if not path then return { success = false, error = "Missing path" } end
+    if not path then return { success = false, error = "Missing path", error_code = "INVALID_PARAMS" } end
     local args = params.args or ""
     local debug_flag = params.debug or false
     local break_on_entry = params.break_on_entry or false
 
     local ok, err = pcall(createProcess, path, args, debug_flag, break_on_entry)
-    if not ok then return { success = false, error = tostring(err) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(err) } end
 
     local ok2, pid = pcall(getOpenedProcessID)
     local result_pid = (ok2 and pid) or 0
@@ -5430,7 +6835,7 @@ end
 
 function cmd_get_opened_process_id(params)
     local ok, pid = pcall(getOpenedProcessID)
-    if not ok then return { success = false, error = tostring(pid) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(pid) } end
     if not pid or pid == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -5439,7 +6844,7 @@ end
 
 function cmd_get_opened_process_handle(params)
     local ok, handle = pcall(getOpenedProcessHandle)
-    if not ok then return { success = false, error = tostring(handle) } end
+    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(handle) } end
     return { success = true, handle = toHex(handle or 0) }
 end
 
@@ -5647,7 +7052,7 @@ function resolveChain(base, offsets)
         cur = ptr + offset
         table.insert(chain, {
             step=i, address=toHex(cur), offset=offset,
-            hex_offset=string.format("+0x%X", offset), pointer_value=toHex(ptr),
+            hex_offset=formatHexDisp(offset), pointer_value=toHex(ptr),
         })
     end
     local finalValue = nil
@@ -5705,11 +7110,361 @@ end
 
 -- >>> END UNIT-24 <<<
 
+-- >>> BEGIN UNIT-25 Composite Analysis Tools <<<
+function cmd_inspect_address(params)
+    local okProc, procErr = requireProcess()
+    if not okProc then return procErr end
+
+    local addr, aerr = parseAddress(params.address)
+    if not addr then
+        return { success = false, error = aerr or "Invalid address", error_code = "INVALID_ADDRESS" }
+    end
+
+    local okSym, sym = pcall(getNameFromAddress, addr, true, true, false)
+    local protRes = cmd_get_memory_protection({ address = addr })
+    local rttiRes = cmd_get_rtti_classname({ address = addr })
+
+    local arch = getArchInfo()
+    local rawBytes = readBytes(addr, 16, true)
+    local hexParts = {}
+    if rawBytes then
+        for i = 1, #rawBytes do
+            hexParts[i] = string.format("%02X", rawBytes[i])
+        end
+    end
+
+    local ptrVal = readPointer(addr)
+    local ptrSym = nil
+    if ptrVal and ptrVal ~= 0 then
+        local okPS, ps = pcall(getNameFromAddress, ptrVal, true, true, false)
+        if okPS and ps and ps ~= "" then ptrSym = ps end
+    end
+
+    local strPreview = nil
+    local okStr, s = pcall(readString, addr, 64, false)
+    if okStr and type(s) == "string" and #s > 0 then
+        strPreview = s
+    end
+
+    return {
+        success = true,
+        address = toHex(addr),
+        arch = arch.is64bit and "x64" or "x86",
+        symbol = (okSym and sym) or "",
+        protection = protRes.success and {
+            read = protRes.read,
+            write = protRes.write,
+            execute = protRes.execute,
+            raw = protRes.raw,
+        } or nil,
+        rtti_classname = (rttiRes and rttiRes.success) and rttiRes.class_name or nil,
+        readable = rawBytes ~= nil,
+        hex_bytes = table.concat(hexParts, " "),
+        values = rawBytes and {
+            byte = rawBytes[1],
+            word = readSmallInteger(addr),
+            dword = readInteger(addr),
+            qword = readQword(addr),
+            float = readFloat(addr),
+            double = readDouble(addr),
+            pointer = ptrVal and toHex(ptrVal) or nil,
+            pointer_symbol = ptrSym,
+            string_preview = strPreview,
+        } or nil,
+    }
+end
+
+function cmd_diff_instances(params)
+    local okProc, procErr = requireProcess()
+    if not okProc then return procErr end
+
+    local addrA, errA = parseAddress(params.addr_a)
+    if not addrA then
+        return { success = false, error = "Invalid addr_a: " .. tostring(errA), error_code = "INVALID_ADDRESS" }
+    end
+    local addrB, errB = parseAddress(params.addr_b)
+    if not addrB then
+        return { success = false, error = "Invalid addr_b: " .. tostring(errB), error_code = "INVALID_ADDRESS" }
+    end
+
+    local stride = tonumber(params.stride) or 4
+    if stride ~= 1 and stride ~= 2 and stride ~= 4 and stride ~= 8 then
+        return { success = false, error = "stride must be 1, 2, 4, or 8", error_code = "INVALID_PARAMS" }
+    end
+    local size = math.max(stride, math.min(tonumber(params.size) or 256, 4096))
+    local maxDiffs = math.max(1, math.min(tonumber(params.max_diffs) or 100, 500))
+
+    local bufA = readBytes(addrA, size, true)
+    if not bufA then
+        return { success = false, error = "Failed to read addr_a at " .. toHex(addrA), error_code = "INVALID_ADDRESS" }
+    end
+    local bufB = readBytes(addrB, size, true)
+    if not bufB then
+        return { success = false, error = "Failed to read addr_b at " .. toHex(addrB), error_code = "INVALID_ADDRESS" }
+    end
+
+    local effSize = math.min(#bufA, #bufB)
+    local totalSlots = math.floor(effSize / stride)
+    local differingSlots = 0
+    local diffs = {}
+
+    local function bytesToRawStr(buf, startIdx, count)
+        local chars = {}
+        for j = 0, count - 1 do
+            chars[j + 1] = string.char(buf[startIdx + j] or 0)
+        end
+        return table.concat(chars)
+    end
+
+    local function bytesToHex(buf, startIdx, count)
+        local parts = {}
+        for j = 0, count - 1 do
+            parts[j + 1] = string.format("%02X", buf[startIdx + j] or 0)
+        end
+        return table.concat(parts, " ")
+    end
+
+    for slot = 0, totalSlots - 1 do
+        local off = slot * stride
+        local idx = off + 1
+        local same = true
+        for j = 0, stride - 1 do
+            if bufA[idx + j] ~= bufB[idx + j] then
+                same = false
+                break
+            end
+        end
+        if not same then
+            differingSlots = differingSlots + 1
+            if #diffs < maxDiffs then
+                local entry = {
+                    offset = off,
+                    hex_offset = string.format("+0x%X", off),
+                    bytes_a = bytesToHex(bufA, idx, stride),
+                    bytes_b = bytesToHex(bufB, idx, stride),
+                }
+                if string.unpack then
+                    local rawA = bytesToRawStr(bufA, idx, stride)
+                    local rawB = bytesToRawStr(bufB, idx, stride)
+                    if stride == 4 then
+                        entry.int32_a = string.unpack("<i4", rawA)
+                        entry.int32_b = string.unpack("<i4", rawB)
+                        entry.float_a = string.unpack("<f", rawA)
+                        entry.float_b = string.unpack("<f", rawB)
+                    elseif stride == 8 then
+                        entry.qword_a = toHex(string.unpack("<I8", rawA))
+                        entry.qword_b = toHex(string.unpack("<I8", rawB))
+                        entry.double_a = string.unpack("<d", rawA)
+                        entry.double_b = string.unpack("<d", rawB)
+                    elseif stride == 2 then
+                        entry.int16_a = string.unpack("<i2", rawA)
+                        entry.int16_b = string.unpack("<i2", rawB)
+                    else
+                        entry.byte_a = bufA[idx]
+                        entry.byte_b = bufB[idx]
+                    end
+                end
+                diffs[#diffs + 1] = entry
+            end
+        end
+    end
+
+    return {
+        success = true,
+        addr_a = toHex(addrA),
+        addr_b = toHex(addrB),
+        size = effSize,
+        stride = stride,
+        total_slots = totalSlots,
+        matching_slots = totalSlots - differingSlots,
+        differing_slots = differingSlots,
+        returned = #diffs,
+        diffs = diffs,
+    }
+end
+-- >>> END UNIT-25 <<<
+
 -- ============================================================================
 -- COMMAND DISPATCHER
 -- ============================================================================
 
+-- >>> BEGIN UNIT-25 Private scans <<<
+function cmd_scan_pointers_to(params)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    local target=ops.address(params.target)
+    local width=getArchInfo().ptrSize
+    local ceiling=width==4 and 0xFFFFFFFF or math.maxinteger
+    if not target or target>ceiling then return ops.failure("INVALID_ADDRESS","Invalid target") end
+    local delta,offset,limit=ops.default(params.max_offset,4096),ops.default(params.offset,0),ops.default(params.limit,100)
+    if not ops.int(delta,0,1048576) or not ops.int(offset,0,9007199254740991) or not ops.int(limit,1,1000) then
+        return ops.invalid("Invalid displacement or page")
+    end
+    local low=math.max(1,target-delta)
+    local function collect(j,total)
+        local modules,why=ops.modules()
+        if not modules then return why end
+        local rows={}
+        for i=offset,math.min(total,offset+limit)-1 do
+            local a=ops.foundAddress(j.fl,i)
+            local read,value=pcall(function() return readPointer(assert(a)) end)
+            local row
+            if read and ops.int(value,low,target) then
+                row={success=true,address=toHex(a),value=toHex(value),offset=target-value,is_static=false}
+                for _,m in ipairs(modules) do
+                    if a>=m.base and a<=m.last then
+                        row.is_static,row.module,row.module_offset=true,m.name,a-m.base
+                        break
+                    end
+                end
+            else
+                row=ops.failure("INVALID_ADDRESS","Unreadable or changed pointer")
+                row.index,row.address=i,a and toHex(a)
+            end
+            rows[#rows+1]=row
+        end
+        return {success=true,total=total,offset=offset,limit=limit,returned=#rows,results=rows}
+    end
+    return ops.launch(params,{option=low==target and soExactValue or soValueBetween,
+        kind=width==4 and vtDword or vtQword,align=tostring(width),lo=0,hi=ceiling,
+        a=tostring(low),b=low~=target and tostring(target) or nil,protection="+W-C",complete=collect})
+end
+
+function ops.byteString(bytes)
+    local parts={}
+    for i,b in ipairs(bytes) do parts[i]=string.format("%02X",b) end
+    return table.concat(parts," ")
+end
+
+-- Only register-direct moves and an unprefixed NOP have an automatic review
+-- path. Do not infer relocation safety from rendered operand text.
+function ops.risk(d)
+    if d.isJump or d.isCall or d.isRet or d.isConditionalJump then return "control_flow" end
+    local bytes=d.bytes
+    if #bytes==1 and bytes[1]==0x90 then return end
+    local i=1
+    if bytes[i]>=0x40 and bytes[i]<=0x4F then i=i+1 end
+    local op,m=bytes[i],bytes[i+1]
+    if op and op>=0x88 and op<=0x8B and m and m>=0xC0 and #bytes==i+1 then return end
+    if tostring(d.parameters):lower():find("rip",1,true) or
+        (m and (m & 0xC7)==5 and (op==0x8D or (op>=0x88 and op<=0x8B))) then return "rip_relative" end
+    return "unverified_relocation"
+end
+
+function ops.decodeSite(dis,a,mod,minimum)
+    local result={success=true,address=toHex(a),instructions={},warnings={},unique=false,validated=false}
+    local bytes,pattern={},{}
+    local span=math.max(14,minimum)
+    while a+#pattern<=mod.last and #pattern<64 do
+        local site=a+#pattern
+        local ok,d=pcall(function()
+            assert(getMemoryProtection(site).x)
+            dis.disassemble(site)
+            local data=dis.getLastDisassembleData()
+            local n=#data.bytes
+            assert(data.address==site and n>=1 and n<=15 and n==getInstructionSize(site))
+            assert(n-1<=mod.last-site and getMemoryProtection(site+n-1).x)
+            assert(ops.byteString(data.bytes)==ops.byteString(readBytes(site,n,true)))
+            return data
+        end)
+        if not ok or #pattern+#d.bytes>64 then break end
+        if #bytes<span then
+            local risk=ops.risk(d)
+            result.instructions[#result.instructions+1]={address=toHex(site),size=#d.bytes,risk=risk or "none"}
+            if risk then result.warnings[#result.warnings+1]=risk.." at "..toHex(site) end
+            for _,b in ipairs(d.bytes) do bytes[#bytes+1]=b end
+        end
+        for i,b in ipairs(d.bytes) do
+            pattern[#pattern+1]=(d.wildcard and d.wildcard[i]) and "??" or string.format("%02X",b)
+        end
+    end
+    if #bytes<minimum then return ops.failure("INVALID_ADDRESS","Incomplete or inconsistent instruction span") end
+    if #bytes<span then result.warnings[#result.warnings+1]="Insufficient fallback span" end
+    result.covered_bytes=#bytes
+    result.original_bytes=ops.byteString(bytes)
+    return result,table.concat(pattern," ")
+end
+
+function ops.reviewTemplate(r,mod,pattern)
+    -- Review only. The site remains unpatched, even in the syntax fixture.
+    local sym="review_"..r.address:sub(3)
+    local mem=sym.."_memory"
+    local script=table.concat({
+        "[ENABLE]", "aobscanmodule("..sym..","..mod.name..","..pattern..")",
+        "assert("..sym..","..r.original_bytes..")", "alloc("..mem..",2048,"..sym..")",
+        "registersymbol("..sym..")",
+        "[DISABLE]", "assert("..sym..","..r.original_bytes..")",
+        "unregistersymbol("..sym..")", "dealloc("..mem..")"
+    },"\n")
+    for _,enable in ipairs({true,false}) do
+        local check=cmd_auto_assemble_check({script=script,enable=enable,target_self=false})
+        if not check.success or not check.valid then
+            r.warnings[#r.warnings+1]=(enable and "Enable" or "Disable").." syntax not independently verified"
+            return
+        end
+    end
+    r.validated,r.skeleton=true,script
+end
+
+function cmd_prepare_hook(params)
+    local ok,err=requireProcess()
+    if not ok then return err end
+    local a,minimum=ops.address(params.address),ops.default(params.min_bytes,5)
+    if not a then return ops.failure("INVALID_ADDRESS","Invalid instruction address") end
+    if not ops.int(minimum,5,32) then return ops.invalid("min_bytes must be 5..32") end
+    if not targetIs64Bit() or not createDisassembler or not getMemoryProtection or not getInstructionSize then
+        return ops.failure("CE_API_UNAVAILABLE","Requires x64 disassembly and protection information")
+    end
+    local modules,why=ops.modules()
+    if not modules then return why end
+    local mod
+    for _,m in ipairs(modules) do
+        if a>=m.base and a<=m.last then
+            if mod then return ops.invalid("Ambiguous instruction module") end
+            mod=m
+        end
+    end
+    if not mod then return ops.failure("NOT_FOUND","Instruction outside loaded modules") end
+    if not mod.name:match("^[%w_%.%-]+$") then return ops.invalid("Unsupported module name") end
+    for _,m in ipairs(modules) do
+        if m~=mod and m.name:lower()==mod.name:lower() then return ops.invalid("Ambiguous module name") end
+    end
+    local made,dis=pcall(createDisassembler)
+    if not made or not dis then return ops.failure("CE_API_UNAVAILABLE","Cannot create disassembler") end
+    local decoded,r,pattern=pcall(ops.decodeSite,dis,a,mod,minimum)
+    local released=pcall(function() dis.destroy() end)
+    if not decoded or not released then return ops.failure("CE_API_ERROR","Disassembly failed") end
+    if not r.success then return r end
+    local function collect(j,total)
+        r.unique=total==1 and ops.foundAddress(j.fl,0)==a
+        if not r.unique then
+            r.warnings[#r.warnings+1]="No unique module match at site"
+        else
+            r.signature=pattern
+            if #r.warnings==0 then ops.reviewTemplate(r,mod,pattern) end
+        end
+        local current=readBytes(a,r.covered_bytes,true)
+        if not current or ops.byteString(current)~=r.original_bytes then
+            return ops.failure("SCAN_ERROR","Instruction bytes changed during review")
+        end
+        return r
+    end
+    return ops.launch(params,{option=soExactValue,kind=vtByteArray,align="1",lo=mod.base,hi=mod.last,
+        scoped=true,hex=true,a=pattern,protection="*X*W*C",complete=collect})
+end
+-- <<< END UNIT-25 >>>
+
 local commandHandlers = {
+    -- >>> BEGIN UNIT-25 Bounded operations <<<
+    start_scan = cmd_start_scan,
+    poll_scan = cmd_poll_scan,
+    batch_read = cmd_batch_read,
+    sample_addresses = cmd_sample_addresses,
+    trace_access_once = cmd_trace_access_once,
+    scan_pointers_to = cmd_scan_pointers_to,
+    prepare_hook = cmd_prepare_hook,
+    export_table_xml = cmd_export_table_xml,
+    -- <<< END UNIT-25 >>>
     -- Process & Modules
     get_process_info = cmd_get_process_info,
     enum_modules = cmd_enum_modules,
@@ -5847,9 +7602,13 @@ local commandHandlers = {
     get_address_list         = cmd_get_address_list,
     get_memory_record        = cmd_get_memory_record,
     create_memory_record     = cmd_create_memory_record,
+    create_pointer_record    = cmd_create_pointer_record,
+    create_script_record     = cmd_create_script_record,
+    create_group_header      = cmd_create_group_header,
     delete_memory_record     = cmd_delete_memory_record,
     get_memory_record_value  = cmd_get_memory_record_value,
     set_memory_record_value  = cmd_set_memory_record_value,
+    set_memory_record_active = cmd_set_memory_record_active,
     -- >>> END UNIT-18 <<<
     -- Input Automation (Unit-17) — system-wide, no process guard required
     get_pixel = cmd_get_pixel,
@@ -5942,15 +7701,35 @@ local commandHandlers = {
     full_access            = cmd_full_access,
     allocate_kernel_memory = cmd_allocate_kernel_memory,
     -- >>> END UNIT-08 <<<
+    -- >>> BEGIN UNIT-25 dispatcher entries <<<
+    inspect_address        = cmd_inspect_address,
+    diff_instances         = cmd_diff_instances,
+    -- >>> END UNIT-25 <<<
 }
 
 -- ============================================================================
 -- MAIN COMMAND PROCESSOR
 -- ============================================================================
 
+local deferred = {
+    scan_all=true, next_scan=true, scan_pointers_to=true, prepare_hook=true,
+    trace_access_once=true, sample_addresses=true
+}
+
+function ops.dispatch(method, handler, params, canWait)
+    if type(params) ~= "table" then return ops.invalid("Expected parameter object") end
+    if not canWait and deferred[method] then
+        return ops.failure("CE_API_UNAVAILABLE", "Deferred operation needs the pipe worker")
+    end
+    ops.refreshTarget()
+    local r = handler(params)
+    if type(r) == "table" and r.pending and serverState.jobs[r.pending] then return r end
+    return ops.normalize(r)
+end
+
 local function executeCommand(jsonRequest)
     local ok, request = pcall(json.decode, jsonRequest)
-    if not ok or not request then
+    if not ok or type(request) ~= "table" then
         return json.encode({ jsonrpc = "2.0", error = { code = -32700, message = "Parse error" }, id = nil })
     end
     
@@ -5963,12 +7742,24 @@ local function executeCommand(jsonRequest)
         return json.encode({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. tostring(method) }, id = id })
     end
     
-    local ok2, result = pcall(handler, params)
+    local ok2, result = pcall(ops.dispatch, method, handler, params, false)
     if not ok2 then
         return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Internal error: " .. tostring(result) }, id = id })
     end
     
-    return json.encode({ jsonrpc = "2.0", result = result, id = id })
+    local okEnc, encoded = pcall(json.encode, { jsonrpc = "2.0", result = result, id = id })
+    if not okEnc then
+        return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Response encoding error: " .. tostring(encoded) }, id = id })
+    end
+    return encoded
+end
+
+-- Finish logging on the main thread before the worker reads the next frame.
+-- A queued callback can overlap the worker's Lua calls on rapid reconnects.
+local function workerLog(msg)
+    if type(synchronize) == "function" then
+        pcall(synchronize, function() log(msg) end)
+    end
 end
 
 -- ============================================================================
@@ -5977,101 +7768,181 @@ end
 -- Replaces v10 Timer architecture to prevent GUI Freezes.
 -- I/O happens in Worker Thread. Execution happens in Main Thread.
 
-local function PipeWorker(thread)
-    log("Worker Thread Started - Waiting for connection...")
-    
-    while not thread.Terminated do
+local function PipeWorker(thread, myGen)
+    workerLog("Worker Thread Started - Waiting for connection...")
+
+    local function isStale()
+        return thread.Terminated or (myGen ~= nil and serverState.generation ~= myGen)
+    end
+
+    while not isStale() do
         -- Create Pipe Instance per connection attempt
         -- Increased buffer size to 256KB for better throughput
         local pipe = createPipe(PIPE_NAME, 262144, 262144)  -- 256 KB buffers (was 64 KB)
         if not pipe then
-            log("Fatal: Failed to create pipe")
+            workerLog("Fatal: Failed to create pipe")
             return
         end
-        
+
+        if isStale() then
+            pcall(function() pipe.destroy() end)
+            return
+        end
+
         -- Store reference so we can destroy it from main thread (stopServer) to break blocking calls
         serverState.workerPipe = pipe
-        
-        -- timeout for blocking operations (connect/read)
-        -- We DO NOT set pipe.Timeout because it auto-disconnects on timeout.
-        -- We rely on blocking reads and pipe.destroy() from stopServer to break the block.
-        -- pipe.Timeout = 0 (Default, Infinite)
-        
+        if isStale() then
+            if serverState.workerPipe == pipe then
+                serverState.workerPipe = nil
+            end
+            pcall(function() pipe.destroy() end)
+            return
+        end
+
         -- Wait for client (Blocking, but in thread so GUI is fine)
-        -- LuaPipeServer uses acceptConnection().
-        -- note: acceptConnection might not return a boolean, so we check pipe.Connected afterwards.
-        
-        -- log("Thread: Calling acceptConnection()...")
         pcall(function()
             pipe.acceptConnection()
         end)
-        
-        if pipe.Connected and not thread.Terminated then
-            log("Client Connected")
+
+        if pipe.Connected and not isStale() then
+            workerLog("Client Connected")
             serverState.connected = true
-            
-            while not thread.Terminated and pipe.Connected do
-                -- Try to read header (4 bytes)
-                -- We use pcall to handle timeouts/errors gracefully
+
+            while not isStale() and pipe.Connected do
+                -- Read 4-byte little-endian frame length; break immediately on disconnect or error
                 local ok, lenBytes = pcall(function() return pipe.readBytes(4) end)
-                
-                if ok and lenBytes and #lenBytes == 4 then
-                    local len = lenBytes[1] + (lenBytes[2] * 256) + (lenBytes[3] * 65536) + (lenBytes[4] * 16777216)
-                    
-                    -- Sanity check length
-                    if len > 0 and len < 32 * 1024 * 1024 then
-                        local payload = pipe.readString(len)
-                        
-                        if payload then
-                            -- CRITICAL: EXECUTE ON MAIN THREAD
-                            -- We pause the worker and run logic on GUI thread to be safe
-                            local response = nil
+                if not ok or not lenBytes or #lenBytes ~= 4 or isStale() then
+                    break
+                end
+
+                local len = lenBytes[1] + (lenBytes[2] * 256) + (lenBytes[3] * 65536) + (lenBytes[4] * 16777216)
+                if len <= 0 or len > 32 * 1024 * 1024 then
+                    workerLog("Invalid frame length (" .. tostring(len) .. "); closing client connection")
+                    break
+                end
+
+                local okPayload, payload = pcall(function() return pipe.readString(len) end)
+                if not okPayload or not payload or #payload ~= len or isStale() then
+                    break
+                end
+
+                -- Decode JSON on the worker thread (keeps CE's main GUI thread responsive)
+                local response = nil
+                local reqId = nil
+                local okDec, request = pcall(json.decode, payload)
+                if not okDec or type(request) ~= "table" then
+                    response = json.encode({ jsonrpc = "2.0", error = { code = -32700, message = "Parse error" }, id = nil })
+                else
+                    local method = request.method
+                    local params = request.params or {}
+                    local id = request.id
+                    reqId = id
+                    local handler = commandHandlers[method]
+
+                    if not handler then
+                        response = json.encode({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. tostring(method) }, id = id })
+                    else
+                        -- CRITICAL: Execute ONLY the CE API handler on the main GUI thread
+                        local okHandler, result = false, nil
+                        local okSync, syncErr = pcall(function()
                             thread.synchronize(function()
-                                response = executeCommand(payload)
+                                if isStale() then return end
+                                okHandler, result = pcall(ops.dispatch, method, handler, params, true)
                             end)
-                            
-                            -- Write response back (Worker Thread)
-                            if response then
-                                local rLen = #response
-                                local b1 = rLen % 256
-                                local b2 = math.floor(rLen / 256) % 256
-                                local b3 = math.floor(rLen / 65536) % 256
-                                local b4 = math.floor(rLen / 16777216) % 256
-                                
-                                pipe.writeBytes({b1, b2, b3, b4})
-                                pipe.writeString(response)
+                            if okHandler and result.pending then
+                                local job = result.pending
+                                result = nil
+                                while not isStale() and not result do
+                                    sleep(25)
+                                    if not isStale() then
+                                        thread.synchronize(function()
+                                            if not isStale() then result = job.result end
+                                        end)
+                                    end
+                                end
                             end
+                        end)
+
+                        if isStale() then
+                            break
+                        end
+
+                        -- Encode JSON response on the worker thread
+                        if not okSync then
+                            response = json.encode({
+                                jsonrpc = "2.0",
+                                error = { code = -32603, message = "Main-thread sync error: " .. tostring(syncErr) },
+                                id = id
+                            })
+                        elseif not okHandler then
+                            response = json.encode({
+                                jsonrpc = "2.0",
+                                error = { code = -32603, message = "Internal error: " .. tostring(result) },
+                                id = id
+                            })
                         else
-                             -- log("Thread: Read payload failed (nil)")
+                            local okEnc, encoded = pcall(json.encode, { jsonrpc = "2.0", result = result, id = id })
+                            if not okEnc then
+                                response = json.encode({
+                                    jsonrpc = "2.0",
+                                    error = { code = -32603, message = "Response encoding error: " .. tostring(encoded) },
+                                    id = id
+                                })
+                            else
+                                response = encoded
+                            end
                         end
                     end
-                else
-                    -- Read failed. If pipe disconnected, the loop will terminate on next check.
-                    if not pipe.Connected then
-                        -- Client disconnected gracefully
+                end
+
+                if isStale() then
+                    break
+                end
+
+                -- Write length-prefixed response back (Worker Thread); break on broken pipe
+                if response then
+                    local rLen = #response
+                    if rLen > 32 * 1024 * 1024 then
+                        response = json.encode({
+                            jsonrpc = "2.0",
+                            error = { code = -32603, message = "Response exceeded 32 MB limit (" .. tostring(rLen) .. " bytes)" },
+                            id = reqId
+                        })
+                        rLen = #response
+                    end
+                    local b1 = rLen % 256
+                    local b2 = math.floor(rLen / 256) % 256
+                    local b3 = math.floor(rLen / 65536) % 256
+                    local b4 = math.floor(rLen / 16777216) % 256
+
+                    local okW1, w1 = pcall(function() return pipe.writeBytes({b1, b2, b3, b4}) end)
+                    local okW2, w2 = false, nil
+                    if okW1 and w1 == 4 then
+                        okW2, w2 = pcall(function() return pipe.writeString(response) end)
+                    end
+                    if not okW1 or w1 ~= 4 or not okW2 or w2 ~= rLen then
+                        break
                     end
                 end
             end
-            
-            serverState.connected = false
-            log("Client Disconnected")
-        else
-            -- Debug: acceptConnection returned but pipe not valid
-            -- This usually happens on termination or weird state
-            if not thread.Terminated then
-                -- log("Thread: Helper log - connection attempt invalid")
+
+            if not isStale() then
+                serverState.connected = false
             end
+            workerLog("Client Disconnected")
         end
-        
-        -- Clean up pipe
-        serverState.workerPipe = nil
-        pcall(function() pipe.destroy() end)
-        
+
+        -- Clean up pipe only if StopMCPBridge has not already claimed and destroyed it
+        if not isStale() and serverState.workerPipe == pipe then
+            serverState.workerPipe = nil
+            pcall(function() pipe.destroy() end)
+        end
+
         -- Brief sleep before recreating pipe to accept new connection
-        if not thread.Terminated then sleep(50) end
+        if not isStale() then sleep(50) end
     end
-    
-    log("Worker Thread Terminated")
+
+    workerLog("Worker Thread Terminated")
 end
 
 -- ============================================================================
@@ -6079,42 +7950,62 @@ end
 -- ============================================================================
 
 function StopMCPBridge()
+    -- Increment generation first so any superseded PipeWorker exits without touching serverState
+    serverState.generation = (serverState.generation or 0) + 1
+
     if serverState.workerThread then
         log("Stopping Server (Terminating Thread)...")
-        serverState.workerThread.terminate()
-        
-        -- Force destroy the pipe if it's currently blocking on acceptConnection or read
-        if serverState.workerPipe then
-            pcall(function() serverState.workerPipe.destroy() end)
-            serverState.workerPipe = nil
-        end
-        
+        local t = serverState.workerThread
         serverState.workerThread = nil
         serverState.running = false
+        pcall(function() t.terminate() end)
+
+        -- Claim and destroy the pipe to unblock acceptConnection / readBytes
+        local p = serverState.workerPipe
+        serverState.workerPipe = nil
+        if p then
+            pcall(function() p.destroy() end)
+        end
+        -- Give the worker thread a brief window to finish unwinding before starting a replacement
+        if type(sleep) == "function" then
+            pcall(sleep, 50)
+        end
     end
-    
-    if serverState.timer then
-        serverState.timer.destroy()
-        serverState.timer = nil
-    end
-    
-    -- CRITICAL: Cleanup all zombie resources (breakpoints, DBVM watches, scans)
+
+    -- CRITICAL: Cleanup all zombie resources (breakpoints, DBVM watches, scans, MDLs, structures, threads)
     cleanupZombieState()
-    
+
+    if next(serverState.failedScans) then
+        log("Cannot verify native scan cleanup. Restart CE.")
+        return false
+    end
+    if ops.busy() then
+        log("Cleanup pending. Wait for native operations to drain before restart.")
+        return false
+    end
+    ops.stopTimer()
     log("Server Stopped")
+    return true
 end
 
+-- Persist teardown hook in global scope so future dofile() reloads stop this exact instance
+_G.__CE_MCP_BRIDGE_STOP = StopMCPBridge
+
 function StartMCPBridge()
-    StopMCPBridge()  -- This now also calls cleanupZombieState()
-    
+    if not StopMCPBridge() then return false end
+
     -- Update Global State
     log("Starting MCP Bridge v" .. VERSION)
-    
+
     serverState.running = true
+    ops.startTimer()
     serverState.connected = false
-    
-    -- Create the Worker Thread
-    serverState.workerThread = createThread(PipeWorker)
+    local myGen = serverState.generation
+
+    -- Create the Worker Thread bound to this generation
+    serverState.workerThread = createThread(function(thread)
+        PipeWorker(thread, myGen)
+    end)
     
     log("===========================================")
     log("MCP Server Listening on: " .. PIPE_NAME)

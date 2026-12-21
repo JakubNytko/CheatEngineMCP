@@ -1,0 +1,81 @@
+{
+  "id": "win-working-with-pages",
+  "title": "Windows Memory Management: Working with Pages",
+  "category": "windows-memory",
+  "summary": "Win32 virtual memory page mechanics: 4 KB pages vs. 64 KB allocation granularity, page states (MEM_COMMIT/RESERVE/FREE), memory types (PRIVATE/MAPPED/IMAGE), PAGE_* protections, copy-on-write, and guard pages.",
+  "source": {
+    "title": "Working with Pages — Win32 Memory Management",
+    "url": "https://learn.microsoft.com/en-us/windows/win32/memory/working-with-pages",
+    "publisher": "Microsoft Learn"
+  },
+  "tags": [
+    "pages",
+    "virtual-memory",
+    "page-protection",
+    "copy-on-write",
+    "mem-commit",
+    "mem-reserve",
+    "page-guard",
+    "virtualalloc",
+    "virtualprotect",
+    "bsod"
+  ],
+  "related_tools": [
+    "enum_memory_regions_full",
+    "get_memory_regions",
+    "get_memory_protection",
+    "set_memory_protection",
+    "full_access",
+    "allocate_memory",
+    "free_memory",
+    "allocate_shared_memory",
+    "dbk_writes_ignore_write_protection",
+    "scan_all"
+  ],
+  "sections": [
+    {
+      "id": "page-granularity-and-states",
+      "title": "Page Size, Allocation Granularity, and Page States",
+      "content": "Windows manages virtual memory in 4 KB (0x1000) pages on x86/x64, while VirtualAlloc reserves address ranges at 64 KB (0x10000) allocation granularity. Every page is in one of three states: MEM_FREE (unallocated), MEM_RESERVE (address range reserved, no physical backing/pagefile committed yet — accessing causes an access violation), or MEM_COMMIT (backed by physical RAM or pagefile and accessible according to its protection flags). Memory regions also carry a type: MEM_PRIVATE (process-private heaps/stacks), MEM_IMAGE (mapped EXE/DLL PE sections), or MEM_MAPPED (memory-mapped files/sections).",
+      "key_points": [
+        "Only MEM_COMMIT pages can be read or written; MEM_RESERVE and MEM_FREE regions return read errors.",
+        "PE code (.text) is typically MEM_IMAGE + PAGE_EXECUTE_READ; writable globals (.data) are MEM_IMAGE + PAGE_READWRITE or PAGE_WRITECOPY; dynamic objects live in MEM_PRIVATE + PAGE_READWRITE."
+      ]
+    },
+    {
+      "id": "page-protections-and-cow",
+      "title": "Page Protection Constants, Copy-on-Write, and Guard Pages",
+      "content": "Page protection controls hardware-enforced access: PAGE_NOACCESS (0x01), PAGE_READONLY (0x02), PAGE_READWRITE (0x04), PAGE_WRITECOPY (0x08), PAGE_EXECUTE (0x10), PAGE_EXECUTE_READ (0x20), PAGE_EXECUTE_READWRITE (0x40), PAGE_EXECUTE_WRITECOPY (0x80), plus modifiers PAGE_GUARD (0x100) and PAGE_NOCACHE (0x200). Copy-on-Write (PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY) lets multiple processes share a single physical DLL page until one process writes to it, at which point the OS faults in a private copy. PAGE_GUARD triggers a one-shot STATUS_GUARD_PAGE_VIOLATION on first access (used for automatic stack growth and anti-cheat traps).",
+      "key_points": [
+        "Before patching read-only code pages (PAGE_EXECUTE_READ), change protection with set_memory_protection() or full_access() — otherwise write_memory() fails.",
+        "Restore original page protection after patching when stealth or W^X hygiene matters.",
+        "Use get_memory_protection(address) to verify readability/writability before reading or writing unknown regions."
+      ]
+    },
+    {
+      "id": "dbvm-query-region-safety",
+      "title": "VirtualQueryEx and DBVM/Anti-Cheat BSOD Prevention",
+      "content": "Standard region enumeration uses VirtualQueryEx (exposed via enum_memory_regions_full). In Cheat Engine, enabling Settings -> Extra -> 'Query memory region routines' hooks kernel memory-region queries in a way that conflicts with DBVM and certain anti-cheat drivers, causing CLOCK_WATCHDOG_TIMEOUT BSODs during scans.",
+      "key_points": [
+        "ALWAYS keep CE Settings -> Extra -> 'Query memory region routines' DISABLED when using DBVM.",
+        "Use dbk_writes_ignore_write_protection(enable) with extreme care — bypassing CoW mutates shared physical pages across ALL processes using that DLL."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Safely Patching Executable Code Bytes",
+      "steps": [
+        "Check current flags with get_memory_protection(address).",
+        "If write is False, call set_memory_protection(address, size, read=True, write=True, execute=True) or full_access(address, size).",
+        "Write patch bytes with write_memory(address, bytes) and verify with read_memory(address, len(bytes)).",
+        "Optionally restore original protection flags (e.g. read=True, write=False, execute=True)."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "Attempting write_memory() or write_integer() on PAGE_EXECUTE_READ or PAGE_READONLY pages fails unless protection is updated first.",
+    "Touching a PAGE_GUARD page can trigger an exception or anti-cheat alert — inspect get_memory_protection() when probing suspicious regions.",
+    "Enabling 'Query memory region routines' in CE Settings with DBVM active can cause CLOCK_WATCHDOG_TIMEOUT BSODs."
+  ]
+}

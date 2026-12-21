@@ -1,3 +1,28 @@
+# Cheat Engine 7.7 Lua API reference
+
+This is the offline copy of `celua.txt` supplied with Cheat Engine 7.7 for Windows. The source file was read from `C:\Program Files\Cheat Engine\celua.txt` alongside `cheatengine-x86_64.exe` (product version 7.7). The text below preserves the installed reference, including its historical version notes. Only line endings and trailing whitespace are normalized.
+
+Source SHA-256 is `aa1342b4a5d5d5c65b255fb3a8fd7b6bcbbac1cd138961669d9f37f43e0b9c00`.
+
+## Bridge lookup
+
+Use the [MCP command reference](MCP_Bridge_Command_Reference.md) for public parameters. Search the [installed reference](#installed-reference) for the corresponding CE names. The [Lua bridge](../../MCP_Server/ce_mcp_bridge.lua) checks availability and adapts some APIs.
+
+| Bridge code | Search terms in the CE reference |
+|---|---|
+| `ops.target` and `getArchInfo` | `getOpenedProcessID`, `getOpenedProcessHandle`, `targetIs64Bit`, `readPointer` |
+| `ops.startTimer` and `ops.elapsed` | `createTimer`, `inMainThread`, `getTickCount` |
+| `ops.probeScan`, `ops.launch` and `ops.scanStep` | `createMemScan`, `firstScan`, `nextScan`, `OnScanDone`, `waitTillDone`, `createFoundList`, `deinitialize` |
+| `ops.cleanupScan` and `ops.drain` | `terminateScan`, `waitTillDone` |
+| `ops.breakpoint` and `ops.release` | `debug_getBreakpointList`, `debug_setBreakpoint`, `debug_removeBreakpointByID` |
+| `cmd_ping` | `dbk_initialized`, `dbvm_initialized` |
+| `cmd_export_table_xml` | `createMemoryStream`, `saveTable(stream, dontDeactivateDesignerForms OPTIONAL)` |
+
+The installed reference documents a boolean result for `waitTillDone(timeout)`. A false result means the wait timed out. The bridge probes completion on a small scan and retains running scans until completion. For `pointer_rescan`, the installed text has no `pointerRescan` entry. The handler checks availability at runtime and can return `CE_API_UNAVAILABLE`.
+
+## Installed reference
+
+```text
 List of CE specific functions and variables:
 
 Global Variables:
@@ -11,12 +36,19 @@ Global Functions:
 getCEVersion(): Returns a floating point value specifying the version of cheat engine
 getCheatEngineFileVersion(): Returns the full version data of the cheat engine version. A raw integer, and a table containing major, minor, release and build
 
-getOperatingSystem(): Returns 0 if CE is running in Windows, 1 for Mac
+getOperatingSystem(): Returns 0 if CE is running in Windows, 1 for Mac, 2 for Linux
+getSystemArchitecture(): Returns 0 when CE is running in i386, 1 for x86_64, 2 for arm32 , 3 for arm64
+getABI(): Returns 0 for windows calling convention. Returns 1 for unix/linux calling convention (for the target process)
 
 darkMode(): Returns true if CE is running in windows Dark Mode. Has no effect on mac
 
 activateProtection(): Prevents basic memory scanners from opening the cheat engine process (Not that useful)
-enableDRM(altitude OPTIONAL, secondaryprocessid OPTIONAL ) : Prevents normal memory scanners from reading the Cheat Engine process (kernelmode)  The secondaryprocessid lets you protect another process. E.g the game itself, so they can't easily see what you change 
+enableDRM(altitude OPTIONAL, secondaryprocessid OPTIONAL ) : Prevents normal memory scanners from reading the Cheat Engine process (kernelmode)  The secondaryprocessid lets you protect another process. E.g the game itself, so they can't easily see what you change
+
+isAdmin(): Returns true if CE is running as admin
+requireAdmin(reason) : If not running as admin, this will show a dialog asking to restart CE with admin rights. It returns true if the launch was successful. It might be a good idea to call closeCE() after it returns true
+
+
 
 fullAccess(address,size): Changes the protection of a block of memory to writable and executable
 setMemoryProtection(address, size, {r:boolean; w: Boolean; x: Boolean}): Sets the given protection on the address range. Note, some systems do not support X and W to be true at the same time
@@ -27,11 +59,11 @@ loadTable(stream ,merge OPTIONAL, ignoreluascriptdialog BOOLEAN): Loads a table 
 saveTable(filename, protect OPTIONAL, dontDeactivateDesignerForms OPTIONAL): Saves the current table. If protect is provided and set to true and the filename has the .CETRAINER extension, it will protect it from reading normally
 saveTable(stream, dontDeactivateDesignerForms OPTIONAL): Saves the current table to a stream object
 
-signTable(filename) : If the current CE install has a valid cheta engine signature, this will sign the specific table with that signature (will pop up the password request)
+signTable(filename) : If the current CE install has a valid cheat engine signature, this will sign the specific table with that signature (will pop up the password request)
 
 note: addresses can be strings, they will get interpreted by ce's symbolhandler
 
-copyMemory(sourceAddress: integer, size: integer, destinationAddress:integer SEMIOPTIONAL, Method:integer OPTIONAL): 
+copyMemory(sourceAddress: integer, size: integer, destinationAddress:integer SEMIOPTIONAL, Method:integer OPTIONAL):
   Copies memory from the given address to the destination address
   If no destinationAddress is given(or nil), CE will allocate a random address for you
 
@@ -42,7 +74,7 @@ copyMemory(sourceAddress: integer, size: integer, destinationAddress:integer SEM
     3: Copy from CE Memory to CE Memory
 
   Returns the address of the copy on success, nil on failure
-  
+
 compareMemory(address1: integer; address2: integer; size: integer;  method: integer)
   Compares the memory and returns true if the same or false and and index where the first disparity is
 
@@ -115,19 +147,23 @@ byteTableToExtended(table, OPTIONAL tableindex=1): number   - Converts a bytetab
 byteTableToString(table, OPTIONAL tableindex=1): string     - Converts a bytetable to a string
 byteTableToWideString(table, OPTIONAL tableindex=1): string - Converts a bytetable to a widestring and converts that to a string
 
-bOr(int1, int2)   : Binary Or
-bXor(int1, int2)  : Binary Xor
-bAnd(int1, int2)  : Binary And
-bShl(int, int2)   : Binary shift left
-bShr(int, int2)   : Binary shift right
-bNot(int)         : Binary not
+bOr(int1, int2)   : Binary Or           (obsolete: use in1 | int2)
+bXor(int1, int2)  : Binary Xor          (obsolete: use int1 ^ int2)
+bAnd(int1, int2)  : Binary And 	        (obsolete: use int & int2)
+bShl(int, int2)   : Binary shift left   (obsolete: use int << int2)
+bShr(int, int2)   : Binary shift right  (obsolete: use int >> int2)
+bNot(int)         : Binary not          (obsolete: use ~int)
 
-enumMemoryRegions() : Returns an indexed table containing the memorylayout. Each entry consists out of: BaseAddress, AllocationBase, AllocationProtect, RegionSize, State, Protect, Type
+enumMemoryRegions() : Returns an indexed table containing the memorylayout. Each entry consists out of: BaseAddress, AllocationBase, AllocationProtect, RegionSize, State, Protect, Type. Some mapped regions will have a field named 'Extra' containing the mapped filename (and in linux the whole map line)
+getMemoryRegionInfo(address): Returns a table containing BaseAddress, AllocationBase, AllocationProtect, RegionSize, State, Protect, Type
 
 writeRegionToFile(filename, sourceaddress,size) : Writes the given region to a file. Returns the number of bytes written
 readRegionFromFile(filename, destinationaddress)
 
 resetLuaState(): This will create a new lua state that will be used. (Does not destroy the old one, so memory leak)
+disableLuaDebug(): enableinfo -  Disables the luaengine debug hook. handy when testing code that takes a long time. Warning: Also disables the ctrl+alt+c to break option
+enableLuaDebug(enableinfo) - Restores the luaengine debug hook
+
 getGlobalVariable(string): Returns the given variable from the main lua state. Only basic types are supported.  (Handy for new lua state threads)
 setGlobalVariable(string, something): Sets the global variable names string in the main lua state.  Only basic types are supported
 
@@ -136,9 +172,9 @@ getRef(integer): ... - Returns whatever the reference points out
 destroyRef(integer) - Removes the reference
 
 encodeFunction(function): string - Converts a given function into an encoded string that you can pass on to decodeFunction
-decodeFunction(string): function - Converts an encoded string back into a function.  Note that the string must be made on the same architecture as it is currently running. 
+decodeFunction(string): function - Converts an encoded string back into a function.  Note that the string must be made on the same architecture as it is currently running.
 
-encodeFunctionEx(string,pathtodll OPTIONAL) - See encodeFunction but uses a script instead of a function, and lets you specify which lua dll to use 
+encodeFunctionEx(string,pathtodll OPTIONAL) - See encodeFunction but uses a script instead of a function, and lets you specify which lua dll to use
 encodeFunctionCompatibilityMode(state) - Set to true if you with to let encodeFunction generate code that can also be loaded by versions before 7.6 (Note that older CE versions can not load scripts made by different cpu architectures)
 
 getTranslationFolder(): Returns the path of the current translation files. Empty if there is no translation going on
@@ -156,16 +192,24 @@ Note: GUI components mainly show in UTF8, some other functions use Ansi, try to 
 enumModules(processid OPTIONAL):
   Returns a table containing information about each module in the current process, or the specified processid
   Each entry is a table with fields
-    Name : String containing the modulename    
+    Name : String containing the modulename
     Address: Integer representing the address the module is loaded
     Size: Integer which holds the size of the module (7.6+)
     Is64Bit: Boolean set to true if it's a 64-bit module
     PathToFile: String to the location this module is loaded
 
+enumSectionsOfModule(modulebase/modulename):
+  Returns a table containing the sections of a specific module
+  Each entry is a table with fields
+    Name: Section name
+    Size: Section size
+    Address: The current address of the section
+    FileAddress: The address in the module file on the disk
 
-md5memory(address, size): Returns a md5 sum calculated from the provided memory. 
-md5file(pathtofile): Returns a md5 sum calculated from the file. 
-getFileVersion(pathtofile): returns the 64-bit file version, and a table that has split up the file version into major, minor, release and build
+
+md5memory(address, size): Returns a md5 sum calculated from the provided memory.
+md5file(pathtofile): Returns a md5 sum calculated from the file.
+getFileVersion(pathtofile): returns the 64-bit file version, and a table that has split up the file version into major, minor, release and build, and since ce 7.7: ProductName, ProductVersion and whatever else the versionstrings resource contains
 
 getFileList(Path:string, searchMask:string OPTIONAL, SearchSubDirs: boolean OPTIONAL, DirAttrib: integer OPTIONAL): Returns an indexed table with filenames
 getDirectoryList(Path:string, SearchSubDirs: boolean OPTIONAL): Returns an indexed table with directory names
@@ -173,10 +217,13 @@ extractFileName(filepath): returns the filename of the path
 extractFileExt(filepath): returns the file extension of the path
 extractFileNameWithoutExt(filepath): Returns the filename of the path, without the extension
 extractFilePath(filepath): removes the filename from the path
+getCurrentScriptPath(): Returns the path of the currently executing code, if it was loaded as a file
 
 getTempFolder() : Returns the path to the temp folder
 fileExists(pathtofile): Returns true if a file exists at that path
 deleteFile(pathtofile): Returns true if a file existed at that path, and now not anymore
+
+loadLuaScriptsFromPath(path: string; skipLoadOrder:boolean OPTIONAL): Loads all the lua scripts in the given folder. if skipLoadOrder is false(default) then if a loadOrder.txt is present in the folder, that file will be used to decide what is loaded and in what order (loadorder can also contain subfoldernames which will cause the executor to load those subfolders the same way)
 
 enableWindowsSymbols(): Will download the PDB files of Windows and load them (Takes a long time the first time)
 getAddress(string, local OPTIONAL): returns the address of a symbol. Can be a modulename or an export. set Local to true if you wish to querry the symboltable of the ce process
@@ -186,6 +233,10 @@ getSymbolInfo(symbolname): Returns a table as defined by the SymbolList class ob
 getModuleSize(modulename): Returns the size of a given module (Use getAddress to get the base address)
 getRTTIClassName(address): Returns the classname of a given structure based on RTTI information (assuming it can be found, returns nil if not or unknown)
 
+getModulePreference() : {modulelist} : Returns the list of modules in the order that take precendence when looking up a symbol that can be present in multuple modules
+setModulePreference(modulename or {modulelist}) : If a single module: Adds that module to the start of the list, if modulelist, replaces the old list with the new list. Note: Omit the extension. So no .dll or .so
+
+
 getStructureElementsFromName(name): When PDB's are loaded, this will return an indexed table with elements: {offset, name, vartpe}
 
 loadNewSymbols(): Scans for changes in the modulelist and loads the symbols of new modules
@@ -193,12 +244,12 @@ reinitializeSymbolhandler(waittilldone: BOOLEAN OPTIONAL, default=TRUE): reiniti
 reinitializeDotNetSymbolhandler(modulename OPTIONAL): Reinitializes only the DotNet part of the symbol list. (E.g After an ILCode has been JITed) (6.4+)
 reinitializeSelfSymbolhandler(waittilldone: BOOLEAN OPTIONAL, default=TRUE): reinitializes the selfsymbolhandler. E.g when new modules have been loaded to CE process
 waitForSections(): Waits till the sections have been enumerated
-waitForExports(): Waits till all DLL Exports are loaded 
+waitForExports(): Waits till all DLL Exports are loaded
 waitForDotNet(): Waits till all .NET symbols are loaded (this includes DLL Exports)
 waitForPDB(): Waits till all PDB symbols are loaded (this includes DLL Exports, and .NET)
 symbolsDoneLoading(): Returns true when all symbols have been loaded
 searchPDBWhileLoading(state: boolean): Will interrupt symbol enum to query the debughelp symbol handler about a specific symbol. This can take a while. Default is false
-symbolHandlerAddModule(pathtofile,baseaddress): Loads the symbols of an arbitrary module (can be a pdb) at the given address
+symbolHandlerAddModule(pathtofile,baseaddress, EnumStructures BOOLEAN OPTIONAL): Loads the symbols of an arbitrary module (can be a pdb) at the given address. EnumStructures  is false by default
 
 errorOnLookupFailure(state): If set to true (default) address lookups in stringform will raise an error if it can not be looked up. This includes symbolnames that are not defined and pointers that are bad. If set to false it will return 0 in those cases
   (Useful for pointers that don't work 100% of the time)
@@ -207,10 +258,10 @@ errorOnLookupFailure(state): If set to true (default) address lookups in stringf
 waitforsymbols(state): If set to true looking up a symbol will wait for the symbol to be loaded(default true)
 
 generateAPIHookScript(address:string, addresstojumpto:string, addresstogetnewcalladdress:string OPT, ext:string OPT, targetself:boolean OPT) : Generates an auto assembler script which will hook the given address when executed
-assemble(line, address OPTIONAL, assemblePreference OPTIONAL, skipRangeCheck OPTIONAL): assembles a single line of code and returns a byte array of the generated code.  
+assemble(line, address OPTIONAL, assemblePreference OPTIONAL, skipRangeCheck OPTIONAL): assembles a single line of code and returns a byte array of the generated code.
   address is the address to assemble this code at
   assemblePreference: apNone=0, apShort=1, apLong=2, apFar=3
-  skipRangeCheck is a boolean.  Which will skip range checks if true and just assembles it, no matter of how wrong the result will be   
+  skipRangeCheck is a boolean.  Which will skip range checks if true and just assembles it, no matter of how wrong the result will be
 autoAssemble(text, targetself OPTIONAL, disableInfo OPTIONAL)
 autoAssemble(text, disableInfo OPTIONAL)
   Runs the auto assembler with the given text. Returns true on success, with as secondary a table you can use when disabling (if targetself is set it will assemble into Cheat Engine itself). If disableInfo is provided the [Disable] section will be handled
@@ -228,9 +279,9 @@ autoAssembleCheck(text, enable, targetself) : Checks the script for syntax error
 compile(text, address OPTIONAL, targetself OPTIONAL, kernelmode OPTIONAL, nodebug OPTIONAL) : Compiles C code and returns a table with the addresses of the symbols on success, or nil with a secondary result containing the errormessage
 compile({indexedtable containing scripts}, address OPTIONAL, targetself OPTIONAL) ) : ^ but allows multiple scripts to be compiled into one
 compileFiles({filelist}, address OPTIONAL, targetself OPTIONAL) ): ^ but takes an indexed list of files
-    {filelist} is an indexed table of filenames. 
+    {filelist} is an indexed table of filenames.
       7.6+: The filelist entry can be a table formatted as: {virtualfilename, stream} and .o files are supported
- 
+
 compileTCCLib() - Compiles the TCC library functions some C code may need to function internally
 
 addCIncludePath(path) : Adds an extra default include path for the compile() function
@@ -244,17 +295,17 @@ dotNetExecuteClassMethod(pathtodll, namespace, classname, methodname, parameters
 
 registerEXETrainerFeature(FeatureName:String, function():table): adds a new feature to the exe trainer generator window, and calls your function when the user builds an .exe trainer.  The function should return a table with table entries: PathToFile and RelativePath.
   example output:
-    [1]: 
+    [1]:
       PathToFile=c:\cefolder\autorun\mycode.lua
       RelativePath="autorun\"
 
-    [2]: 
+    [2]:
       PathToFile=c:\cefolder\autorun\dlls\mycode.lua
       RelativePath="autorun\mylib.dll"
 
 Note: This runs AFTER the table has been packaged already
 
-                  
+
 unregisterEXETrainerFeature(id)
 
 
@@ -272,7 +323,7 @@ registerLuaFunctionHighlight(functionname): Makes the lua highlighter show the f
 unregisterLuaFunctionHighlight(functionname): Removes the given name from showing up as a functionkeyword
 
 
-registerSymbolLookupCallback(function(string):integer, location): ID  6.4+
+registerSymbolLookupCallback(function(string, fullsymbolstring):integer, location): ID  6.4+
   Registers a function to be called when a a symbol is parsed
   Location determines at what part of the symbol lookup the function is called
     slStart: The very start of a symbol lookup. Before tokenization
@@ -284,6 +335,7 @@ registerSymbolLookupCallback(function(string):integer, location): ID  6.4+
     slFailure: Called when it has no clue what the given string is
 
     Note: slNotSymbol and slFailure are similar, but failure comes only if there's no token after the current token that can be concatenated. Else slNotSymbol will loop several times till all tokens make up the full string
+    Note: CE 7.7 added the fullsymbolstring for slNotModule and later in case the full string is useful (so you can return nil if you know the current symbol is not the final symbol)
 
 
   Return an Integer with the corresponding address if you found it. Nil or 0 if you didn't.
@@ -291,7 +343,7 @@ registerSymbolLookupCallback(function(string):integer, location): ID  6.4+
 unregisterSymbolLookupCallback(ID): Removes the callback
 
 
-registerAddressLookupCallback(function(integer):string, first: boolean): ID
+registerAddressLookupCallback(function(integer):string, first: boolean OPTIONAL): ID
   Registers a function to be called when the name of an address is requested. First will make it get put at the front of the list. Also, if first is true it will go even before CE's internal lookup
 
 unregisterAddressLookupCallback(ID): Removes the callback
@@ -300,15 +352,15 @@ registerGlobalStructureListUpdateNotification(function(sender)): ID -  Calls the
 unregisterGlobalStructureListUpdateNotification(id) - removes the callback with the given ID
 
 
-registerStructureAndElementListCallback(function StructureListCallback(), function elementlistcallback(id1,id2) ) : Registers a function to be called when a structure needs to be dissected 
+registerStructureAndElementListCallback(function StructureListCallback(), function elementlistcallback(id1,id2) ) : Registers a function to be called when a structure needs to be dissected
   function StructureListCallback() will be a function that returns an array of list of structures in table format
   the entries are build up as:
     name: string - name of the structure
     id1: integer - id you can use for whatever(e.g moduleid). It will be passed on to elementlistcallback when this structure is picked
     id2: integer - id you can use for whatever(e.g structureid inside the module). It will be passed on to elementlistcallback when this structure is picked
 
-  
-  function elementlistcallback(id1,id2) will be a function that returns an array of structure elements in table format
+
+  function elementlistcallback(id1,id2) will be a function that returns an array of structure elements in table format  (obsolete: use registerStructureDissectOverride)
   the entries are build up as:
     name: string
     offset: integer
@@ -319,15 +371,21 @@ registerStructureAndElementListCallback(function StructureListCallback(), functi
 unregisterStructureAndElementListCallback(ID)
 
 
-registerStructureDissectOverride(function(structure, baseaddress): table):
+registerStructureDissectOverride(function(structure, baseaddress): boolean):
   same as onAutoGuess, but is called by the structure dissect window when the user chooses to let cheat engine guess the structure for him.
   Use the structure object to fill it in
   Return true if you have filled it in, or false or nil if you did not
 
   Tip: Use inputQuery to ask the user the size if your function doesn't do that automatically
 
-
 unregisterStructureDissectOverride(ID)
+
+registerStructureDissectOverride2(function(baseaddress): structure)
+  see registerStructureDissectOverride but you can just create your own structure or return an existing structure (saves on redefining the same structure over and over)
+  it also doesn't bother asking the user anything. You can do that yourself if you wish
+
+unregisterStructureDissectOverride2(ID)
+
 
 registerStructureNameLookup((function(address): name, address OPTIONAL), first OPTIONAL):
   Registers a function to be called when dissect data asks the user for the name of a new structure define. If you have code that can look up the name of a structure, and perhaps also the real starting point, you can use this to improve the data dissection.
@@ -348,11 +406,8 @@ registerAutoAssemblerPrologue(function(script, syntaxcheck), postAOB:boolean=fal
 
 unregisterAutoAssemblerPrologue(ID)
 
-registerAutoAssemblerTemplate(name, function(script: TStrings; sender: TFrmAutoInject), shortcut OPTIONAL ): id - Registers an template for the auto assembler. The script parameter is a TStrings object that has a direct connection to the current script. (All script parsing is up to you...).  Returns an ID
-unregisterAutoAssemblerTemplate(ID)
 
-
-registerProcessListCallback(function(): list) : Registers a processlist override.  
+registerProcessListCallback(function(): list) : Registers a processlist override.
   list is an indexed array with it's value field a table formatted as:
     Pid: integer - the processid
     Name: string - The processname
@@ -363,7 +418,7 @@ registerProcessListCallback(function(): list) : Registers a processlist override
 
 registerModuleListCallback(function(): list) - Registers a modulelist override
   list is an indexed array with it's value field a table formatted as:
-    Name : String containing the modulename    
+    Name : String containing the modulename
     Address: Integer representing the address the module is loaded
     Size: Integer which holds the size of the module
     Is64Bit: Boolean set to true if it's a 64-bit module
@@ -374,7 +429,38 @@ registerModuleListCallback(function(): list) - Registers a modulelist override
         Size: integer - Size of the section
         Address: integer - Address of the section
         FileAddress: integer - Location of this section in the file
- 
+
+
+registerAutoAssemblerTemplate(name, function(script: TStrings; sender: TFrmAutoInject), shortcut OPTIONAL ): id - Registers an template for the auto assembler. The script parameter is a TStrings object that has a direct connection to the current script. (All script parsing is up to you...).  Returns an ID
+
+unregisterAutoAssemblerTemplate(ID)
+
+
+createTableOption(name, 'Display Name', ctBoolean/ctString) - creates a new table->config option with the given display name which will be saved in and loaded from a table (CheatTable attributes). if the configtype is ctBoolean it will be a checkbox, else it will be text and when clicked the user will be asked top input text
+deleteTableOption(name) - deletes the given table option
+
+setTableOption(name,value) : Sets the specified option
+getTableOption(name): gets the specific option
+
+
+createSettingsOption(internalSettingName, Description, ctBoolean/ctString, settingsTabName OPTIONAL, index OPTIONAL, initialstate OPTIONAL, function OnStateChange(internalSettingName) OPTIONAL) - creates a new setting in ce's settings window (checkbox or string).
+  if settingsTabName is nil then it goes somewhere in 'general settings'
+  if settingsTabName doesn't exist yet it will be created. If it does, the new setting will be added to the end of the current list of options
+
+  if settingsTabName is provided the setting will be stored under the subkey of the same name. (So it can also be accessed by getSettings(settingsTabName)  ) if it's not then it will be stored in the root setting config of Cheat Engine (in that case getSettings() )
+
+  if the settingsTabName does not exist yet, the index field can specify how high in the list the new settings group will be at
+
+  when created and the registry contains the given name the checkbox/string will be filled in accordingly. If not, it will be false/empty. Use initialstate or setSettingsOption to set it (or use getSettings)
+
+
+getSettingsOption(internalSettingName, settingsTabName OPTIONAL)
+setSettingsOption(internalSettingName,boolean/string) : sets the setting
+setSettingsOption(internalSettingName,settingsTabName, boolean/string) : sets the setting
+
+
+
+
 generateCodeInjectionScript(script: Tstrings, address: string, farjmp: boolean) - Adds a default codeinjection script to the given script
 generateAOBInjectionScript(script: Tstrings, symbolname: string, address: string, commentradius(default 10), farjmp: boolean) - Adds an AOB injection script to the given script
 generateFullInjectionScript(script: Tstrings, address: string, commentradius(default 10), farjmp: boolean) - Adds a Full Injection script to the given script
@@ -402,13 +488,14 @@ getWindowlist(): Returns a table with the windowlist (pid - window caption ).  T
 
 
 getThreadlist(List): fills a List object with the threadlist of the currently opened process. Format: %x
+getThreadlist(): Returns an indexed list of threadid's Index 1 will usually be the main thread id (7.7+)
 getHandleList(filter OPTIONAL): returns a table with all the handles in the system(Filter 0=everything, 1=target process handles only, 2 handles to target process, 3 handles to ce process).  Each handle entry has fields: ProcessID, ObjectTypeIndex, HandleAttributes, HandleValue, Object and GrantedAccess.  Note: Object will be invalid if you use the 32-bit CE on a 64-bit windows
 
 closeRemoteHandle(handle, processid OPTIONAL): Closes the handle of a process.
 
 duplicateHandle(handle): Duplicates the provided CE based handle into the target process (You still need tell the target about this handle, like an injected dll data block)
 duplicateHandle(handle, Mode (0/1) ): If mode is 0 then it's the same as just duplicateHandle(handle), but if it's 1 it duplicates the target process handle into CE's process
-duplicateHandle(handle, fromPID, toPID): Copies the handle from the given process to the target process. 
+duplicateHandle(handle, fromPID, toPID): Copies the handle from the given process to the target process.
 
 
 function onOpenProcess(processid):
@@ -423,7 +510,7 @@ function onTableLoad(before): If defined this function will be called twice when
 
 function onLuaError(errorstring): if defined this function will be called when a lua error happens. The string returned will be the error shown
 
-function onPointerMapGenerationStart(): Called when a pointermap is about to be generated. The specific thread that calls tyhis will do so.  (Use this to adjust the readProcessMemory output)
+function onPointerMapGenerationStart(): Called when a pointermap is about to be generated. The specific thread that calls this will do so.  (Use this to adjust the readProcessMemory output)
 function onPointerMapGenerationFinish(): Called when a pointermap has finished being generated
 
 
@@ -440,7 +527,8 @@ getPointerSize() : Gets the current pointersize
 setAssemblerMode(int): 0=32-bit, 1=64-bit
 pause() : pauses the current opened process
 unpause(): resumes the current opened process
-
+isPaused(): returns true if the target is paused by CE. Also returns true if broken on a breakpoint
+getProcessAge() : Returns the number of milliseconds since the target process has been created
 
 getCPUCount(): Returns the number of CPU's
 cpuid(EAX,ECX): returns a table with CPUID info (EAX, EBX, ECX, EDX)
@@ -487,14 +575,14 @@ runCommand(exepath, parameters or {parameter1, parameter2}, pathtoexecutein OPTI
 
 
 getTickCount() : Returns the current tickcount since windows was started. Each tick is one millisecond
-getTimeStamp() : Returns a string containing the current time (H:M:S.ms) 
-processMessages() : Lets the main eventhandler process the new messages (allows for new button clicks)
+getTimeStamp() : Returns a string containing the current time (H:M:S.ms)
+processMessages() : Lets the main eventhandler process the new messages (allows for new button clicks. Warning, not recommended: Other lua scripts executing during this time, like timers, can end up modifying local variables. If possible, better use processMessagesPaintOnly or a timer yourself)
 processMessagesPaintOnly() : Handles some basic paint and null messages so windows won't mark it as unresponsive during long runs.  The main difference from processMessages is that it does not handle mouse or keyboard events
 inMainThread(): Returns true if the current code is running inside the main thread (6.4+)
 integerToUserData(int):  Converts a given integer to a userdata variable
 userDataToInteger(UserDataVar):  Converts a given userdata variable to an integer
 
-synchronize(function(...), ...): Calls the given function from the main thread. Returns the return value of the given function
+synchronize(function(...), ...): Calls the given function from the main thread. Returns the return values of the given function
 queue(function(...),...): calls the given function from the main thread. Does not wait for the result. Note: Be sure to synchronize and call checkSynchronize() before freeing the calling thread.  Note2: The queue will be emptied and NOT executed if the thread is freed. So it's not recommended without setting freeOnTerminate to false
 checkSynchronize(timeout OPTIONAL): Call this from an infinite loop in the main thread when using threading and synchronize calls. This will execute any queued synchronize calls
 
@@ -521,7 +609,7 @@ injectLibrary(filepath, skipsymbolreloadwait OPTIONAL): Same as injectDLL, just 
 injectDotNetDLL(dllpath, FullClassName, MethodName,parameterstring, timeout optional)
 
 executeCode(address, parameter OPTIONAL, timeout OPTIONAL) : address - Executes a stdcall function with 1 parameter at the given address in the target process  and wait for it to return. The return value is the result of the function that was called
-executeCodeLocal(addres, parameter OPTIONAL): address -  Executes a stdcall function with 1 parameter at the given address in the target process. The return value is the result of the function that was called
+executeCodeLocal(address, parameter OPTIONAL): address -  Executes a stdcall function with 1 parameter at the given address in the target process. The return value is the result of the function that was called
 
 executeCodeEx(callmethod, timeout, address, {type=x,value=param1} or param1,{type=x,value=param2} or param2,...)
 callmethod: 0=stdcall, 1=cdecl
@@ -534,7 +622,7 @@ callmethod: 0=stdcall, 1=cdecl
           2=double (64-bit float)
           3=ascii string (will get converted to a pointer to that string)
           4=wide string (will get converted to a pointer to that string)
-     
+
     value: anything base type that lua can interpret
     }
   if just param is provided CE will guess the type based on the provided type
@@ -557,19 +645,24 @@ executeMethod(callmethod, timeout, address, {regnr=0..15,classinstance=xxxxxxxx}
     13: R13
     14: R14
     15: R15
-  
+
 
   If no register number is provided then ECX(1) is picked
   If instance is nil it is the same as executeCodeEx
 
+executeCodeExThread(threadid, callmethod, timeout, address, {type=x,value=param1} or param1,{type=x,value=param2} or param2,...) : See executeCodeEx but allows you to set the thread to execute the code from
+executeMethodThread(threadid, callmethod, timeout, address, {regnr=0..15,classinstance=xxxxxxxx} or classinstance, {type=x,value=param1} or param1, {type=x,value=param2} or param2,...) - See executeMethodThread, but allows you to set the thread to execute the code from
+
 executeCodeLocalEx(address, {type=x,value=param1} or param1,{type=x,value=param2} or param2,...)
   Calls a function using the given callmethod and parameters
-  
-  
+
+
   If a direct parameter is given instead of a table entry describing the type, CE will 'guess' the type it is
 
   Returns the E/RAX value returned by the called function (if no timeout or other interruption)
 
+
+executeCode_ptrace(address,...): Linux only. Uses ptrace to stop the main thread and make it execute the given . ... is the parameters given as integers. It returns the function result, or nil on error.  Windows users may want to use ExecuteCodeExThread for a similar method but then for windows
 
 
 
@@ -643,11 +736,10 @@ unhookWndProc(hwnd) - call this when done with the hook.  Not calling this will 
 cheatEngineIs64Bit(): Returns true if CE is 64-bit, false if 32-bit
 targetIs64Bit(): Returns true if the target process is 64-bit, false if 32-bit
 targetIsX86(): Returns true if the target process is x86 based
-targetIsArm(): Returns true if the target process is arm based 
+targetIsArm(): Returns true if the target process is arm based
 targetIsAndroid(): Returns true if the target process is running on the Android OS
 targetIsRosetta(): Returns true if the target process is running inside the rosetta emulator (macos only)
 
-getABI(): Returns 0 for windows calling convention. Returns 1 for unix/linux calling convention
 
 
 getCheatEngineDir(): Returns the folder Cheat Engine is located at
@@ -661,8 +753,13 @@ splitDisassembledString(disassembledstring): Returns 4 strings. The address, byt
 
 getInstructionSize(address): Returns the size of an instruction (basically it disassembles the instruction and returns the number of bytes for you)
 getPreviousOpcode(address): Returns the address of the previous opcode (this is just an estimated guess)
+getFunctionRange(address): Returns a guess by CE what it thinks could potentially be the start and stop address of a function (2 return values)
+isJumpDestination(address, range): Returns true if the destination is being jumped to from the function the address is in
+disassembleBytes(hexadecimalbytestring or {bytetable},address OPTIONAL) : Disassembles the given bytes and returns the result.
 
-disassembleBytes(hexadecimalbytestring or {bytetable},address OPTIONAL) : Disassembles the given bytes and returns the result. 
+
+
+
 
 beep() : Plays the fabulous beep/ping sound!
 playSound(stream, waittilldone OPTIONAL): Plays the given memorystream containing a .WAV formatted memory object. If waittilldone is true the script will stop executing till the sound has stopped
@@ -734,7 +831,7 @@ getXBox360ControllerState(ControllerID OPTIONAL) : table - Fetches the state of 
     ThumbLeftX: Horizontal position of the left thumbstick (-32768 to 32767)
     ThumbLeftY: Verital position of the left thumbstick (-32768 to 32767)
     ThumbRightX: Horizontal position of the right thumbstick (-32768 to 32767)
-    ThumbRightY: Vertical position of the right thumbstick (-32768 to 32767)  
+    ThumbRightY: Vertical position of the right thumbstick (-32768 to 32767)
 
 
 setXBox360ControllerVibration(ControllerID, leftMotor, rightMotor) - Sets the speed of the left and right vibrating motor inside the controller. Range (0 to 65535 where 0 is off)
@@ -815,11 +912,13 @@ debug_addThreadToNoBreakList(threadid): This will cause breakpoints on the provi
 debug_removeThreadFromNoBreakList(threadid): removed the threadid from the list
 
 debug_setBreakpointForThread(threadid, address, size OPTIONAL, trigger OPTIONAL, breakpointmethod OPTIONAL, functiontocall() OPTIONAL) : sets a breakpoint of a specific size at the given address for the specified thread. if trigger is bptExecute then size is ignored. If trigger is ignored then it will be of type bptExecute, which obviously also ignores the size then as well.  (Other triggers are bptAccess and bptWrite)
-debug_setBreakpoint(address, size OPTIONAL, trigger OPTIONAL, breakpointmethod OPTIONAL, functiontocall() OPTIONAL) 
-debug_setBreakpoint(address, size OPTIONAL, trigger OPTIONAL, functiontocall() OPTIONAL) 
+debug_setBreakpoint(address, size OPTIONAL, trigger OPTIONAL, breakpointmethod OPTIONAL, functiontocall() OPTIONAL)
+debug_setBreakpoint(address, size OPTIONAL, trigger OPTIONAL, functiontocall() OPTIONAL)
 debug_setBreakpoint(address, functiontocall() OPTIONAL)
 debug_removeBreakpoint(address) : if the given address is a part of a breakpoint it will be removed
+debug_removeBreakpointByID(id) : removes a breakpoint based on it's ID (returned as 2nd parameter by setbreakpoint) Useful when the same address has multiple breakpoints set for some reason
 debug_continueFromBreakpoint(continueMethod) : if the debugger is currently waiting to continue you can continue with this. Valid parameters are :co_run (just continue), co_stepinto(when on top of a call, follow it), co_stepover (when on top of a call run till after the call)
+
 debug_getXMMPointer(xmmregnr) :
   Returns the address of the specified xmm register of the thread that is currently broken
   This is a LOCAL Cheat Engine address. Use Local memory access functions to read and modify
@@ -845,6 +944,7 @@ If the target is currently stopped on a breakpoint, but not done through an onBr
 You can get and set the context back with these functions before execution continues"
 debug_getContext(BOOL extraregs) - Fills the global variables for the regular registers. If extraregs is true, it will also set FP0 to FP7 and XMM0 to XMM15
 debug_setContext(BOOL extraregs)
+debug_getCurrentContextTable(BOOL extraregs) - Returns a table with the current context
 debug_updateGUI() - Will refresh the userinterface to reflect the new context if the debugger was broken
 
 
@@ -855,6 +955,10 @@ getComment(address) : Gets the userdefined comment at the specified address
 setComment(address, text) : Sets a userdefined comment at the specifried address. %s is used to display the autoguess value if there is one
 getHeader(address) : Gets the userdefined header at the specified address
 setHeader(address) : Sets the userdefined header at the specified address
+
+
+getCEPatreonSessionID(getNewID: boolean): gets the current CE SessionID for patreon members. Returns nil if no session was found. if getNewID is true it will generate a new session for you where you can login and verify your details. No checking is done if you are in fact a patreon member. the sessionid will be used for that later with the online API
+
 
 registerBinUtil(config) Registers a binutils toolset with CE (for assembling and disassembling in other cpu instruction sets)
 config is a table containing several fields that describe the tools, and lets you specify extra parameters
@@ -881,7 +985,7 @@ inheritsFromControl(object): Returns true if the given object inherits from the 
 inheritsFromWinControl(object): Returns true if the given object inherits from the WinControl class
 
 createClass(classname): Creates an object of the specified class (Assuming it's a registered class and has a default constructor)
-createComponentClass(classname, owner): Creates an object of the specified component inherited class 
+createComponentClass(classname, owner): Creates an object of the specified component inherited class
 
 
 Class definitions
@@ -1004,6 +1108,8 @@ properties
   OnExit : function - Function to be called when the WinControl loses focus
 
 methods
+  beginUpdateBounds() : Stops internal bound updates. Call this when you plan to move many objects around/resizing them
+  endUpdateBounds() : Resumes updates
   getControlCount()  Returns the number of Controls attached to this class
   getControl(index) : Returns a WinControl class object
   getControlAtPos(x,y):  Gets the control at the given x,y position relative to the wincontrol's position
@@ -1090,6 +1196,7 @@ methods
   setText(string) : Sets the strings of the given strings object to the given text (can be multiline)
   indexOf(string): Returns the index of the specified string. Returns -1 if not found
   insert(index, string): Inserts a string at a specific spot moving the items after it
+  insertText(index,[[strings]]): inserts multiple strings at the given index
 
   getCount(): Returns the number is strings in the list
   remove(string); Removes the given string from the list
@@ -1129,7 +1236,7 @@ createStringlist() : Creates a stringlist class object (for whatever reason, lua
 
 properties
   Sorted : boolean - Determines if the list should be sorted
-  Duplicates : DuplicatesType - Determines how duplicates should be handled when the list is sorted
+  Duplicates : DuplicatesType - Determines how duplicates should be handled when the list is sorted (options: 'dupIgnore', 'dupAccept', 'dupError')
   CaseSensitive: boolean - Determines if the list is case sensitive or not.
 
 methods
@@ -1167,25 +1274,31 @@ ControlScrollBar Class (Inheritance: Object)
   Page: Word - slider size in pixels
   Smooth: Boolean
   Position: Integer - (limited to 0 to range-page)
-  Range: Integer 
+  Range: Integer
   Tracking: Boolean - Gives feedback when the slider is moved
   Visible: Boolean
 
 ScrollingWinControl Class (Inheritance: CustomControl->WinControl->Control->Component->Object)
-properties 
+properties
   HorzScrollBar: ControlScrollBar
   VertScrollBar: ControlScrollBar
 
 Form Class: (Inheritance: ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 properties
   DesignTimePPI: integer - the PPI/DPI at the time the form was designed
+  AlphaBlend: boolean - when set to true the value of AlphaBlendValue will have a meaning
+  AlphaBlendValue: byte (value between 0 and 255 indicating how translucent the window will be)
+  Ghost: boolean - (Windows only) when set to true, clicks will fall through to the underlaying window
+                     Tip: combine this with a hotkey if you want a overlay to be clickable at times
+                     Tip2: Set the FormStyle to fsSystemStayOnTop and alphablend for a overlay in games (assuming they don't use fullscreen lock mode)
   AllowDropFiles: boolean - Allows files to be dragged into the form
   ModalResult: integer - The current ModalResult value of the form. Note: When this value gets set the modal form will close
   Menu: MainMenu - The main menu of the form
 
   OnClose: function(sender) - The function to call when the form gets closed
+  OnCloseQuery: function(sender) : boolean - Called when a form is requested to be closed by the user. Return true to allow it
   OnDropFiles: function(sender, {filenames}) - Called when files are dragged on top of the form. Filenames is an arraytable with the files
-  FormState: FormState string ReadOnly - The current state of the form. Possible values: fsCreating, fsVisible, fsShowing, fsModal, fsCreatedMDIChild, fsBorderStyleChanged, fsFormStyleChanged, fsFirstShow, fsDisableAutoSize 
+  FormState: FormState string ReadOnly - The current state of the form. Possible values: fsCreating, fsVisible, fsShowing, fsModal, fsCreatedMDIChild, fsBorderStyleChanged, fsFormStyleChanged, fsFirstShow, fsDisableAutoSize
 
 
 methods
@@ -1221,8 +1334,8 @@ methods
 
 CEForm Class: (Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 createForm(visible OPT): creates a CEForm class object(window) and returns the pointer for it. Visible is default true but can be changed
-createFormFromFile(filename): Returns the generated CEform
-createFormFromStream(stream): Returns the generated CEform
+createFormFromFile(filename): Returns the generated CEform (7.7+:can be a frm or lfm)
+createFormFromStream(stream): Returns the generated CEform (7.7+:can be a frm or lfm)
 
 properties
   DoNotSaveInTable: boolean - Set this if you do not wish to save the forms in the table
@@ -1236,7 +1349,7 @@ methods
 
 TfrmLuaEngine class: (Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 getLuaEngine() : Returns the main lua engine form object (Creates it if needed)
-createLuaEngine() : Creates a new lua engine form object. If there is no main luaengine window, this will become it. 
+createLuaEngine() : Creates a new lua engine form object. If there is no main luaengine window, this will become it.
 
 properties
   mOutput: Memo - Output of the luaengine window
@@ -1327,9 +1440,9 @@ properties
   Text: string - The current contents of the editfield
   CaretPos: Point - The posaition of the caret
   PasswordChar: string[1] - When not set to char0 this will make the edit field show the character instead of the given text
-  SelText: string - The current selected contents of the edit field 
+  SelText: string - The current selected contents of the edit field
   SelStart: number - The starting index of the current selection (zero-indexed)
-  SelLength: number - The length of the current selection. 
+  SelLength: number - The length of the current selection.
   OnChange: function - The function to call when the editfield is changed
   OnKeyPress: function - The function to call for the KeyPress event.
   OnKeyUp: function - The function to call for the KeyUp event.
@@ -1391,7 +1504,7 @@ methods
     ssAutoBoth: " " " " ...
 
 
-SynEdit class: 
+SynEdit class:
 createSynEdit(owner,mode OPTIONAL): Creates a synedit object. mode: 0=Lua highlighting, 1=Auto Assembler highlighting 2=C code
 properties
   Lines: Stringlist - Contains the text
@@ -1416,7 +1529,7 @@ methods
   Undo()
   MarkTextAsSaved()
   ClearSelection();
-  SelectAll();     
+  SelectAll();
 
 ButtonControl Class: (Inheritance: WinControl->Control->Component->Object)
 
@@ -1856,10 +1969,10 @@ methods
   getTextHeight(text)
   getPixel(x,y)
   setPixel(x,y,color)
-  floodFill(x,y, color OPTIONAL default=brush.Color, filltype OPTIONAL default=fsSurface): Fills the picture till/with a color.  
-    filltype can be 
-      fsSurface: fill till the color (it fills all except this color)        
-      fsBorder:  fill this color (it fills only connected pixels of this color)      
+  floodFill(x,y, color OPTIONAL default=brush.Color, filltype OPTIONAL default=fsSurface): Fills the picture till/with a color.
+    filltype can be
+      fsSurface: fill till the color (it fills all except this color)
+      fsBorder:  fill this color (it fills only connected pixels of this color)
 
 
   ellipse(x1,y1,x2,y2)
@@ -1898,7 +2011,7 @@ properties
   Pitch: string - 'fpDefault', 'fpVariable', 'fpFixed'
   Color: integer
   CharSet: integer
-  Quality: string - 'fqDefault', 'fqDraft', 'fqProof', 'fqNonAntialiased', 'fqAntialiased', 'fqCleartype', 'fqCleartypeNatural' 
+  Quality: string - 'fqDefault', 'fqDraft', 'fqProof', 'fqNonAntialiased', 'fqAntialiased', 'fqCleartype', 'fqCleartypeNatural'
   Style: string set - ['fsBold', 'fsItalic', 'fsStrikeOut', 'fsUnderline']
 
 methods
@@ -1973,8 +2086,13 @@ methods
 
 
 GenericHotkey Class : (Inheritance:  Object)
-createHotkey(function, keys, ...) : returns an initialized GenericHotkey class object. Maximum of 5 keys
+createHotkey(function, keys, ...) : returns an initialized GenericHotkey class object. Maximum of 5 keys.  The function will be called over and over again as long as the key is down and the hotkey repeat interval is exceeded
 createHotkey(function, {keys, ...}) : ^
+
+createHotkeyEx(HotkeyDownFunction, HotkeyUpFunction, keys, ...) : Same as createHotkey but doesn't repeat the call of HotkeyDownFunction and calls HotkeyUpFunction when the key is up (if detected by the keypoll interval)
+createHotkeyEx(HotkeyDownFunction, HotkeyUpFunction, {keys, ...})
+
+
 
 properties
   DelayBetweenActivate: integer - Interval in milliseconds that determines the minimum time between hotkey activations. If 0, the global delay is used
@@ -1995,11 +2113,11 @@ CommonDialog class: (Inheritance: CommonDialog->Component->Object)
   methods
     Execute() : Shows the dialog and return true/false depending on the dialog
 
-ColorDialog class: 
+ColorDialog class:
 createColorDialog(owner OPTIONAL) - Creates a new colordialog
 properties
   property Color: integer - The currently selected color
-  property CustomColors: TStrings - List of custom colors ( entry looks like ColorA = FFFF00 ... ColorX = C0C0C0 ) 
+  property CustomColors: TStrings - List of custom colors ( entry looks like ColorA = FFFF00 ... ColorX = C0C0C0 )
 
 methods
 
@@ -2106,8 +2224,10 @@ methods
   writeDword(integer)
   readQword(): integer
   writeQword(integer)
-  readString(stringlengthinbytes) : Reads a given stringcount
+  readString(stringlengthincharacters): Reads a given stringcount
   writeString(string, include0terminator: boolean OPTIONAL=false)
+  readWideString(stringlengthincharacters) : Reads a given widestring and converts it to a normal string
+  writeWideString(string, include0terminator: boolean OPTIONAL=false)
   readAnsiString(): string - Reads a string that has been written with writeAnsiString (the length of the string is part of the data)
   writeAnsiString(string)
 
@@ -2127,7 +2247,7 @@ methods
 
 
 FileStream Class (Inheritance: HandleStream->Stream->Object)
-createFileStream(filename, mode)  - 
+createFileStream(filename, mode)  -
   Creates a filestream object.  mode can be fmCreate(0xff00), fmOpenRead, fmOpenWrite or fmOpenReadWrite and can be or-ed with
   fmShareCompat(0x0000), fmShareExclusive(0x0010), fmShareDenyWrite(0x0020), fmShareDenyRead(0x0030) or fmShareDenyNone(0x0040)
 
@@ -2218,7 +2338,7 @@ properties
   value: string - Value used depending on what kind of hotkey is used
   ID: integer - Unique id of this hotkey (ReadOnly)
   Active: boolean - True if it's hotkey will be handled, false if this hotkey is ignored
-  Description: string - The description of this hotkey  
+  Description: string - The description of this hotkey
   HotkeyString: string - The hotkey formatted as a string (ReadOnly)
   ActivateSound: string - Tablefile name of a WAV file inside the table which will get played on activate events
   DeactivateSound: string - Tablefile name of a .WAV file inside the table which will get played on deactivate events
@@ -2269,13 +2389,13 @@ properties
   ShowAsSigned: boolean - Self explanatory
   AllowIncrease: boolean - Allow value increasing, unfreeze will reset it to false
   AllowDecrease: boolean - Allow value decreasing, unfreeze will reset it to false
-  Collapsed: boolean - Set to true to collapse this record or false to expand it. Use expand/collapse methods for recursive operations. 
-  IsGroupHeader: boolean - Set to true if the record was created as a Group Header with no address or value info. 
+  Collapsed: boolean - Set to true to collapse this record or false to expand it. Use expand/collapse methods for recursive operations.
+  IsGroupHeader: boolean - Set to true if the record was created as a Group Header with no address or value info.
   IsAddressGroupHeader: boolean - Set to true if the record was created as a Group Header with address.
   IsReadable: boolean - Set to false if record contains an unreadable address. NOTE: This property will not be set until the value property is accessed at least once. (ReadOnly)
   Selected: boolean
   Options: String set - a string enclosed by square brackets filled with the options seperated by a comma. Valid options are: moHideChildren, moActivateChildrenAsWell, moDeactivateChildrenAsWell, moRecursiveSetValue, moAllowManualCollapseAndExpand, moManualExpandCollapse, moAlwaysHideChildren
-  
+
   DropDownLinked: boolean - if dropdown list refers to list of another memory record eg. (memrec name)
   DropDownLinkedMemrec: string - Description of linked memrec or emptystring if not linked
   DropDownList : StringList - list of "value:description" lines, lists are still separate objects when linked, read-write
@@ -2335,7 +2455,7 @@ methods
   getHotkeyByID(integer): Returns the hotkey with the given id
 
   reinterpret()
-  createHotkey({keys}, action, value OPTIONAL, description OPTIONAL): Returns a hotkey object 
+  createHotkey({keys}, action, value OPTIONAL, description OPTIONAL): Returns a hotkey object
 
   disableWithoutExecute(): Sets the entry to disabled without executing the disable section
   beginEdit() : Call when you wish to take a long time to edit a record. (e.g external editor) It prevents the record from getting deleted
@@ -2345,16 +2465,16 @@ global events
   function onMemRecPreExecute(memoryrecord, newstate BOOLEAN):
     If above function is defined it will be called before action* has been performed.
     Active property is about to change to newState.
-  
+
   function onMemRecPostExecute(memoryrecord, newState BOOLEAN, succeeded BOOLEAN):
     If above function is defined it will be called after action*.
     Active property was supposed to change to newState.
     If 'succeeded' is true it means that Active state has changed and is newState.
-    
+
     newState and succeeded are read only.
-  
+
     *action can be: running auto assembler script (ENABLE or DISABLE section), freezing and unfreezing.
-  
+
 
 
 Addresslist Class: (Inheritance: Panel->WinControl->Control->Component->Object)
@@ -2364,7 +2484,7 @@ properties
   SelCount: integer- The number of records that are selected
   SelectedRecord: MemoryRecord - The main selected record
   MemoryRecord[]: MemoryRecord - Array to access the individial memory records
-  List: The internal Treeview control of the addresslist
+  List: The internal Treeview control of the addresslist. It contains special MemoryRecordTreeNodes which hold a memrec variable that leads directly to the memoryrecord. (symbol link to node.data)
   [] = MemoryRecord - Default accessor
 
   CheckboxActiveSelectedColor: color
@@ -2421,19 +2541,24 @@ setSpecialScanOptionsOverride({}): Sets certain scan options that are usually on
   Not setting an entry will make them revert back to the original state if they where previously set
 
 properties
+  Priority: string - Thread priority in which the scanner scans the memory. Can be one of the following: 'tpIdle', 'tpLowest', 'tpLower', 'tpNormal', 'tpHigher', 'tpHighest', 'tpTimeCritical'
+  FoundCount: integer - the number of results found in the last scan (7.7+)
   LastScanWasRegionScan: boolean - returns true is the previous scan was an unknown initial value
   LastScanValue: string
-  LastScanType: ScanType/string - 'stNewScan', 'st v   ', 'stNextScan'
+  LastScanType: ScanType/string - 'stNewScan', 'stNextScan', 'stFirstScan'
   ScanresultFolder: string - Path where the results are stored(READONLY)
   OnScanDone: function(memscan) - Set a function to be called when the scan has finished
   OnGuiUpdate: function(memscan, TotalAddressesToScan, CurrentlyScanned, ResultsFound) - Called during the scan so you can update the interface if needed
   FoundList: FoundList - The foundlist currently attached to this memscan object
   OnlyOneResult: boolean - If this is set to true memscan will stop scanning after having found the first result, and written the address to "Result"
   IsUnique: boolean - Same as OnlyOneResult but will use multiple threads, so if the value is not unique you will be given a random address
+  ErrorString: string - contains a string containing an error if an error occured
+  FoundCount: Integer - The number of results that where found in the previous scan
   Result: Integer - If OnlyOneResult is used this will contain the address after a scan has finished
+  Results: {} - Returns an indexed table with all the found addresses 7.7+  (Fetching this will call waitTillDone() for you)
 
   CodePage: boolean;
-  ScanOption: TScanoption 
+  ScanOption: TScanoption: one of : for first and next: soExactValue, soValueBetween, soBiggerThan, soSmallerThan.  next can also use: soIncreasedValue, soIncreasedValueBy, soDecreasedValue, soDecreasedValueBy, soChanged, soUnchanged
   VariableType: TVariableType
   VarType: TVariableType : ^
   Roundingtype: TRoundingType
@@ -2442,20 +2567,20 @@ properties
   Scanvalue2: string : Secondary value to scan (e.g value between scan)
   Startaddress: integer
   Stopaddress: integer
-  Hexadecimal: boolean 
+  Hexadecimal: boolean
   BinaryStringAsDecimal: boolean
-  UTF16: boolean 
-  Casesensitive: boolean 
-  Fastscanmethod: TFastScanMethod 
+  UTF16: boolean
+  Casesensitive: boolean
+  Fastscanmethod: TFastScanMethod
   Fastscanparameter: string
   Customtype: TCustomType
 
   ScanWritable:    TScanregionpreference ('scanDontCare', 'scanExclude', 'scanInclude')
-  ScanExecutable:  TScanregionpreference ('scanDontCare', 'scanExclude', 'scanInclude') 
+  ScanExecutable:  TScanregionpreference ('scanDontCare', 'scanExclude', 'scanInclude')
   ScanCopyOnWrite: TScanregionpreference ('scanDontCare', 'scanExclude', 'scanInclude')
-  
+
   Percentage: boolean
-  CompareToSavedScan: boolean 
+  CompareToSavedScan: boolean
   SavedScanName: string
 
 methods
@@ -2463,6 +2588,7 @@ methods
   firstScan() : Does a first scan based on the given property values
   nextScan() : Does a next scan based on the given property values
   newScan() : Clears the current results
+  terminateScan(force:Boolean OPTIONAL) : Tells the scanner you wish to stop the ongoing scan. If force is true, be more aggressive in killing the scan and wait up to 5 seconds
 
   firstScan(scanoption, vartype, roundingtype, input1, input2 ,startAddress ,stopAddress ,protectionflags ,alignmenttype ,"alignmentparam" ,isHexadecimalInput ,isNotABinaryString, isunicodescan, iscasesensitive);
     Does an initial scan.
@@ -2545,11 +2671,11 @@ methods
     savedResultName: String that holds the name of a saved result list that should be compared against. First scan is called "FIRST"
 
 
-  waitTillDone() : Waits for the memscan thread(s) to finish scanning. Always use this
-  saveCurrentResults(name) : Save the current scanresults to a unique name for this memscan. This save can be used to compare against in a subsequent next scan
-  getSavedResultList(): Returns an indexed table of all the saved results (strings)
-  getSavedResultHandler(name): Gets the 'SavedResultHandler' object with this name (nil on failure)
-  getAttachedFoundlist() : Returns a FoundList object if one is attached to this scanresults. Returns nil otherwise
+  waitTillDone(timeout OPTIONAL): boolean - Waits for the memscan thread(s) to finish scanning. Always use this (or Results). Returns false if timeout triggered
+  saveCurrentResults(name) - Save the current scanresults to a unique name for this memscan. This save can be used to compare against in a subsequent next scan
+  getSavedResultList()- Returns an indexed table of all the saved results (strings)
+  getSavedResultHandler(name)- Gets the 'SavedResultHandler' object with this name (nil on failure)
+  getAttachedFoundlist() - Returns a FoundList object if one is attached to this scanresults. Returns nil otherwise
 
 
   setOnlyOneResult(state): If set to true before you start a scan, this will cause the scanner to only return one result. Note that it does not work with a foundlist
@@ -2588,7 +2714,12 @@ properties
   DisassemblerView: The disassemblerview class of this memoryview object
   HexadecimalView: The hexadecimalview class of this memoryview object
 methods
-  -
+  addMarkedAddress(addres): Add a marked address
+  removeMarkedAddress(address) : Removes the specified marked address if it's in the list
+  clearMarkedAddresses() : Removes all marked addresses
+  isMarkedAddress(address): returns true if the given address is in the marked address list
+  disassembleSelectedFunction(): returns the disassembly of the currently selected function (address, bytes, opcode and comment)
+
 
 DisassemblerviewLine class: (Inheritance: Object)
 properties
@@ -2597,11 +2728,11 @@ properties
   OnDisassemblerViewOverride: Called when a line is about to be rendered
     funtion(address, addressstring, bytestring, opcodestring, parameterstring, specialstring)
       return addressstring, bytestring, opcodestring, parameterstring, specialstring
-    end 
-  History: OrderedList - Holds the history navigation   
+    end
+  History: OrderedList - Holds the history navigation
 
 methods
-  -
+
 
 Disassemblerview class: (Inheritance: Panel->CustomControl->WinControl->Control->Component->Object)
   The visual disassembler used on the memory view window
@@ -2667,6 +2798,7 @@ properties
   Name: string - This name will be shown when the thread terminated abnormally
   Finished: boolean - Returns true if the thread has reached the end.  Do not rely on this if the thread is freeOnTerminate(true) (which is the default)
   Terminated: boolean - Returns true if the Terminate method has been called
+  Priority: string - The priority of the thread. One of : tpIdle, tpLowest, tpLower, tpNormal, tpHigher, tpHighest, tpTimeCritical
   Result: string - The result of the thread function as a string
 
 methods
@@ -2681,6 +2813,9 @@ methods
 
   waitfor() :
     Waits for the given thread to finish (Not recommended to call this from inside the thread itself)
+
+  waitfor(timeout) :
+    Waits for the given thread to finish for 'timeout' milliseconds.  If the thread finished before timeout is reached, it returns true, else false
 
   suspend() :
     Suspend the thread's execution
@@ -2713,7 +2848,7 @@ properties
 methods
   resetEvent()
   setEvent()
-  waitFor(timeout): Waits for the event to be set. Returns wrSignaled(0), wrTimeout(1), wrAbandoned(2) or wrError(3);  
+  waitFor(timeout): Waits for the event to be set. Returns wrSignaled(0), wrTimeout(1), wrAbandoned(2) or wrError(3);
 
 
 Semaphore class: (Inheritance: Object)
@@ -2769,7 +2904,7 @@ structColumn class:
 properties:
 Address: integer - The current address
 AddressText: string - Gets/sets the visual address
-Focused: boolean - Gets/sets the focused state 
+Focused: boolean - Gets/sets the focused state
 
 methods:
 focus(): focuses the current column
@@ -2792,8 +2927,9 @@ addColumns(): Adds a new columns to the specific group and returns it's structCo
 Structure class related functions:
 getStructureCount(): Returns the number of Global structures. (Global structures are the visible structures)
 getStructure(index): Returns the Structure object at the given index
+getStructure(name): Returns the Structure object with the given name (Also finds internal types) Case sensitive
 createStructure(name): Returns an empty structure object (Not yet added to the Global list. Call structure.addToGlobalStructureList manually)
-createStructureFromName(string): If PDB files are loaded this will create a structure with that name if it can be found
+createStructureFromName(string): If PDB files are loaded this will create a structure with that name if it can be found. (Called by CE's structure dissect if ChildClassName is set. Can be overriden)
 
 
 
@@ -2802,6 +2938,7 @@ Properties:
   Name: String - The name of the structure
   Size: Integer - The number of bytes between the last element and the start. ReadOnly
   Count: Integer - Number of elements in the structure. ReadOnly
+  Internal: boolean - When set this structure will be available for selection as a child but will not show up in the dissectedstruct list dropdown and won't be saved on table save. The structure will also be mostly read only so configure it before setting the flag
   Element[]: structureElement - Returns the structure element at the given index. Readonly
   [] = Element[]
 Methods:
@@ -2809,6 +2946,7 @@ Methods:
   setName(name): Sets the name
   getElement(index): Returns a structureElement object (Changing offsets can change the index)
   getElementByOffset(offset): Returns a structureElement object where the specified offset is at least the requested offset
+  getElementByOffsetExact(offset): Returns the first structureElement with the exact offset. Nil if no elements with this offset
   addElement(): Adds a new blank structureElement and returns it
   autoGuess(baseaddresstoguessfrom, offset, size)
   fillFromDotNetAddress(address, changeName): Fills the structure with the layout gathered from querying .NET.  If changeName is true, the structure will take the name of the .NET class.  (6.4+)
@@ -2817,6 +2955,7 @@ Methods:
   endUpdate(): Call this when done
   addToGlobalStructureList(): Add this to the list of structures for the user to select from. (Global structures will get saved to the table)
   removeFromGlobalStructureList(): Remove from the list of structures.
+  clone(newname: string) : Duplicates a structure (useful for dealing with inheritance and you don't want it to look like pointers)
 
 
 StructureElement class: (Inheritance: Object)
@@ -2825,14 +2964,20 @@ Properties:
   Offset: integer - The offset of this element
   Name: string - The name of this element
   Vartype: integer - The variable type of this element
+  BitStart: integer - If the vartype is vtBinary this specifies the start bit of the value
+  BitSize: integer - If the vartype is vtBinary this specifies the length in bits of the value
+
   CustomType: CustomType - if Vartype is vtCustom this is the associated custom type
   CustomTypeName: string - The name of the custom type. Empty string if no custom type
   DisplayMethod: string - The displaymethod of the entry : 'dtUnsignedInteger', 'dtSignedInteger' or 'dtHexadecimal'
   ChildStruct: structure - If not nil this element is a pointer to the structure defined here
   ChildStructStart: integer - The number of bytes inside the provided childstruct. (E.g: It might point to offset 10 of a certain structure)
+  ChildClassName: string - A hint for autoguess when expanding a node when childstruct is nil.  (If you hook CreateStructureFromName this will be the name given on expand)
   Bytesize: integer - The number of bytes of this element. Readonly for basic types, writable for types that require a defined length like strings and array of bytes
   BackgroundColor: integer - The background color of the element
-  
+  OnCreateChild: function(sender, address OPTIONAL): struct - Called when the node of this element is being expanded by the user and ChildStruct is not defined yet. Here you can create your own structure and return that. If you return nil,true other routines will try to guess it. If you return only nil it stops there
+
+
 Methods:
   getOwnerStructure(): Returns the structure this element belongs to
   getOffset(): Returns the offset of this element
@@ -2895,7 +3040,7 @@ dbk_getPEProcess(processid) : Returns the pointer of the EProcess structure of t
 dbk_getPEThread(threadid) : Gets the pointer to the EThread  structure
 
 dbk_readMSR(msr): Reads the msr
-dbk_writeMSR(msr, msrvalue): Writes the msr 
+dbk_writeMSR(msr, msrvalue): Writes the msr
 dbk_executeKernelMemory(address, parameter) :
   Executes a routine from kernelmode (e.g a routine written there with auto assembler)
   parameter can be a value or an address. It's up to your code how it's handled
@@ -2913,7 +3058,7 @@ dbvm_getCR4(): Returns the real Control Register 4 state
 dbvm_readPhysicalMemory(address, size): bytetable
 dbvm_writePhysicalMemory(address, bytetable)
 
-dbvm_watch_writes(PhysicalAddress, bytesize OPTIONAL, OPTIONS OPTIONAL,  internalentrycount OPTIONAL, Optional1, Optional2) : 
+dbvm_watch_writes(PhysicalAddress, bytesize OPTIONAL, OPTIONS OPTIONAL,  internalentrycount OPTIONAL, Optional1, Optional2) :
   Starts watching writes to the given address range
   OPTIONS is a binary field.
     (1 << 0): Log the same RIP multiple times (if different registers)
@@ -2933,29 +3078,29 @@ dbvm_watch_retrievelog(ID) : Returns an array of watch event data. (Context of t
 dbvm_watch_disable(ID) : Disables the watch operation
 
 
-dbvm_cloak_activate(physicalbase, virtualbase OPTIONAL): 
+dbvm_cloak_activate(physicalbase, virtualbase OPTIONAL):
   Hides an executable memory range (4096 bytes) from snooping eyes
   Note: It is recommended to cause a copy-on-write on the target first, else this will affect all processes that have this memory block loaded
 dbvm_cloak_deactivate(physicalbase): Disables the cloak and restores the executable memory to what the system thinks it is
 dbvm_cloak_readOriginal(physicalbase): Reads the memory that will get executed.  On success returns a 4096 byte long bytetable starting from the base of the page (remember, lua indexes start at 1, so offset 0 is index 1)
-dbvm_cloak_writeOriginal(physicalbase, bytetable[4096]): Writes the memory that will get executed. 
+dbvm_cloak_writeOriginal(physicalbase, bytetable[4096]): Writes the memory that will get executed.
 
 dbvm_changeregonbp(physicaladdress, changereginfo, virtualaddress OPTIONAL): boolean
   sets a breakpoint at the given position. When a breakpoint hits the registers will be changed according to the changereginfo table
     changereginfo table:  (set the field to nil, or don't define it, if you don't want to change it)
-      newCF: integer/boolean (false=0, true=1) 
-      newPF: integer/boolean (false=0, true=1) 
-      newAF: integer/boolean (false=0, true=1) 
-      newZF: integer/boolean (false=0, true=1) 
-      newSF: integer/boolean (false=0, true=1) 
+      newCF: integer/boolean (false=0, true=1)
+      newPF: integer/boolean (false=0, true=1)
+      newAF: integer/boolean (false=0, true=1)
+      newZF: integer/boolean (false=0, true=1)
+      newSF: integer/boolean (false=0, true=1)
       newOF: integer/boolean (false=0, true=1)
       newRAX: integer
       newRBX: integer
-      newRCX: integer 
+      newRCX: integer
       newRDX: integer
-      newRSI: integer 
+      newRSI: integer
       newRDI: integer
-      newRBP: integer 
+      newRBP: integer
       newRSP: integer
       newRIP: integer
       newR8:  integer
@@ -2969,10 +3114,10 @@ dbvm_changeregonbp(physicaladdress, changereginfo, virtualaddress OPTIONAL): boo
 
 dbvm_removechangeregonbp(physicaladdress) : Disables the changeregonbp breakpoint
 
-dbvm_traceonbp(PhysicalAddress, stepcount, VirtualAddress, {secondaryoptions}) : Sets a int3 breakpoint at the given address after cloaking that page and when hit does a trace. 
+dbvm_traceonbp(PhysicalAddress, stepcount, VirtualAddress, {secondaryoptions}) : Sets a int3 breakpoint at the given address after cloaking that page and when hit does a trace.
 secondaryoptions is a table:
   logFPU: boolean
-  logStack: boolean         
+  logStack: boolean
 
 dbvm_traceonbp_getstatus() : status, count, maxcount - Returns the status (0=no trace configured. 1=trace configured but not started yet, 2=trace configured and started, 3=trace done) and the number of steps the trace currently holds
 dbvm_traceonbp_stoptrace() : requests the trace to stop
@@ -2981,7 +3126,7 @@ dbvm_traceonbp_retrievelog() : Returns an array of traceentries. (Context of the
 
 dbvm_bp_getBrokenThreadListSize() : Returns the number of breakpoint slots currently available
 dbvm_bp_getBrokenThreadEventShort(id) : Returns a table with information about the specific breakpoint slow
-dbvm_bp_getBrokenThreadEventFull(id) : Returns a bigger table (fpu and stack) 
+dbvm_bp_getBrokenThreadEventFull(id) : Returns a bigger table (fpu and stack)
 dbvm_bp_setBrokenThreadEventFull(id,state) : Sets the state of the frozen thread
 dbvm_bp_resumeBrokenThread(id, continueMethod) : Resumes the specific thread.  continueMethod can be 0=run, 1=step into
 dbvm_bp_getProcessAndThreadIDFromEvent(ThreadEvent): processid,threadid - Returns the processid and threadid of the provided threadEvent. On failure processid will be nil, and threadid will contain text
@@ -3007,14 +3152,14 @@ dbk_writesIgnoreWriteProtection(state): Set to true if you do not wish to initia
 getPhysicalAddressCR3(CR3, address): Looks up the physical address for the given virtual address in the given pagetable base. Returns nil if not paged
 readProcessMemoryCR3(CR3, address, size): Reads the virtual memory of the given process's CR3 value. Returns a bytetable on success, nil if fail to read (paged out)
 writeProcessMemoryCR3(CR3, address, bytetable): Reads the virtual memory of the given process's CR3 value
- 
+
 
 
 allocateKernelMemory(size) : Allocates a block of nonpaged memory and returns the address
 freeKernelMemory(address) : Frees the given memory region
 
 mapMemory(address, size,  frompid OPTIONAL, topid OPTIONAL): maps a specific address to the usermode context from the given PID to the given PID. If the PID is 0 or not specified, the cheat engine process is selected. This functions returns 2 results. Address and MDL. The MDL you will need for unmapMemory()
-unmapMemory(address, mdl)                                                         
+unmapMemory(address, mdl)
 
 
 
@@ -3186,7 +3331,7 @@ Disassembler Class (Inheritance: Object)
 
 createDisassembler() - Creates a disassembler object that can be used to disassemble an instruction and at the same time get more data
 getDefaultDisassembler() - Returns the default disassembler object used by a lot of ce's disassembler routines (Only use this from the main thread)
-getVisibleDisassembler() - Deprectad. Returns a stub disassembler for backward compatability. It's function overrides are set the other visible disasemblers will use that if they themselves don't have an ovverride. Special codes are: {H}=Hex value {R}=Register {S}=Symbol {N}=Nothing special {C######}=RGB color , {B######}=Background RGB color were ###### is 0xBBGGRR 
+getVisibleDisassembler() - Deprectad. Returns a stub disassembler for backward compatability. It's function overrides are set the other visible disasemblers will use that if they themselves don't have an ovverride. Special codes are: {H}=Hex value {R}=Register {S}=Symbol {N}=Nothing special {C######}=RGB color , {B######}=Background RGB color were ###### is 0xBBGGRR
 
 registerGlobalDisassembleOverride(function(sender: Disassembler, address: integer, LastDisassembleData: Table): opcode, description): Same as Disassembler.OnDisassembleOverride, but does it for all disassemblers, including newly created ones.  Tip: Check the sender to see if you should use syntax highlighting codes or not
   This function returns an ID you can pass on to unregisterGlobalDisassembleOverride()  6.4+
@@ -3205,11 +3350,13 @@ Methods
   getLastDisassembleData() : Returns the LastDisassembleData table.
     The table is build-up as follow:
       address: integer - The address that was disassembled
+      prefix: string - The prefix before the opcode (rep, lock,...)
       opcode: string - The opcode without parameters
       parameters: string - The parameters
       description: string - The description of this opcode
       commentsoverride: string - If set, this will be the comments/LastParamatersToString result
       bytes: table - A table containing the bytes this instruction consists of (1.. )
+      wildcard: table - A boolean table that coincides with the bytes. true means the byte should be masked when doing an aob scan
 
       modrmValueType: DisAssemblerValueType  - Defines the type of the modrmValue field (dvtNone=0, dvtAddress=1, dvtValue=2)
       modrmValue: Integer - The value that the modrm specified. modrmValueType defines what kind of value
@@ -3257,7 +3404,7 @@ properties:
 
 methods:
 -
- 
+
 
 
 
@@ -3279,6 +3426,8 @@ methods
 
   writeBytes(ByteTable, size OPTIONAL): Writes the provided byte table to the pipe. if size is not provided, the whole table is sent. Returns the number of bytes sent, or nil on failure
   readBytes(size: integer): returns a byte table from the pipe, or nil on failure
+  readBytesMin(minsize: integer, maxsize: integer OPTIONAL): returns a bytetable from the pipe with the minimum number of bytes.
+    If no max is given it keeps reading until the read buffer is empty. if minsize=0 and nothing to read, it will return immeadiately. Do not assume that then the buffer is emoty everything has been read.
 
   readDouble(): Read a double from the pipe, nil on failure
   readFloat(): Read a float from the pipe, nil on failure
@@ -3291,6 +3440,7 @@ methods
   readByte(): Read a byte from the pipe, nil on failure
 
   readString(size: integer): Reads a string from the pipe, nil on failure.  (Can support 0-byte chars)
+  readStringMin(minsize: integer, maxSize: integer OPTIONAL): Reads a string from the pipe, nil on failure.  (Can support 0-byte chars)
   readWideString(size: integer): Reads a widestring from the pipe, nil on failure
 
   writeDouble(v: double): Writes a double to the pipe. Returns the number of bytes sent, nil on failure
@@ -3313,7 +3463,7 @@ methods:
 -
 
 LuaPipeServer Class: (Inheritance: LuaPipe>Object)
-  Class launching the server side of a pipe
+  Class launching the server side of a pipe (default timeout=0, doesn't timeout waiting for data)
 
 createPipe(pipename, inputsize OPTIONAL, outputsize OPTIONAL, maxInstanceCount OPTIONAL) : Creates a LuaPipeServer which can be connected to by a pipe client. InputSize and Outputsize define buffers how much data can be in the specific buffer before the writer halts.  Default input and output size is 4096 for both. MaxInstanceCount determines the number of concurrent pipes of this names can be available. Default 1
 
@@ -3323,8 +3473,24 @@ properties
 
 
 methods
-  acceptConnection() - Waits for a client to connect to this pipe (Warning: Freezes the thread this is executed in)
+  acceptConnection(split OPTIONAL) - Waits for a client to connect to this pipe (Warning: Freezes the thread this is executed in).
+    If split is true, it creates a new LuaPipe object you can use for communication. Tip: Use threads
+    maxInstanceCount must be higher than 1 if you wish to accept multiple instances at the same time. This function will return nil on failure
 
+
+LuaServerSocket Class (Inheritance: LuaPipe>Object)
+  TCP socket handler. Uses LuaPipe as backbone. (default timeout=0, doesn't timeout waiting for data)
+createServerSocket(port: integer, localhostOnly: boolean OPTIONAL): Opens a blocking TCP socket at the given port. Use acceptConnection() to accept the connection
+
+properties
+
+methods
+  acceptConnection(split OPTIONAL) - Waits for a client to connect to this socket (Warning: Freezes the thread this is executed in) If split is true, it creates a new LuaPipe object you can use for communication. Tip: Use threads
+
+
+
+LuaClientSocket Class (Inheritance: LuaPipe>Object)
+connectToTCPServer(hostname: string, port: integer): Returns a LuaPipeClient connected to the given host and port.
 
 
 openLuaServer(Name):
@@ -3360,7 +3526,7 @@ Settings class
 global functions
   reloadSettingsFromRegistry(): This will cause cheat engine to reload the settings from the registry and apply them
 
-  getSettings(path Optional, nilResults OPTIONAL): Settings - Returns a settings object. If path is nil it will point to the Cheat Engine main settings (Registry) . If name is provided the settings currently accessed will be the one at the subkey provided. if nilResults is true values that don't exist return nil instead of an empty string
+  getSettings(path Optional, nilInsteadOfEmpty OPTIONAL): Settings - Returns a settings object. If path is nil it will point to the Cheat Engine main settings (Registry) . If name is provided the settings currently accessed will be the one at the subkey provided. if nilInsteadOfEmpty is true values that don't exist return nil instead of an empty string.
   Note: Keep in mind that it returns a new object each call, even if he same name is used multiple times
 
 
@@ -3374,6 +3540,7 @@ methods
   setBinaryValue(name, stream, size OPTIONAL) : Sets binary data in the registry value. If size is given, write from the current position. If not, or size=0, writes from position 0 to the end
   getBinaryValue(name): bytetable
   setBinaryValue(name, bytetable)
+  getValueList() : Returns a table of all the values in this registry key
 
 
 
@@ -3406,7 +3573,7 @@ Methods
   getSymbolFromString(searchkey)
   addModule(modulename, modulepath, address, size, is64bit)
   deleteModule(modulename)
-  deleteModule(address)  
+  deleteModule(address)
   addSymbol(modulename, searchkey, address, symbolsize, skipAddressToSymbolLookup OPTIONAL, extradata OPTIONAL)
     Adds a symbol to the symbollist
     extradata is a table which can be used to fill in a return type and parameters for function calls. It has the following fields:
@@ -3447,10 +3614,13 @@ global functions
   getInternet(string) - Returns an internet class object.  The string provided will be the name of the client provided
 
 properties
-  Header : string - the additional header to be sent with the next getURL request
+  OnReceiveData: function(sender, data) - if assigned this callback will return the most recently received data as a lua string. This is handy for incomming streaming data so you don't have to wait for all data to be ready first. Keep track of the previous data yourself. This runs in the same thread as the getURL/postURL command (So synchronize when accessing UI controls)
+  ReceiveTimeout: time to wait for a result in milliseconds (default 120000 (120 seconds))
+  Header : string - the additional header to be sent with the next getURL/postURL request
+                    for postURL: if Content-Type is not set, it will be set for you to application/x-www-form-urlencoded
 methods
-  getURL(path) - returns a string containing the contents of the url. nil on failure
-  postURL(path, urlencodeddata) - posts the given data to the path and returns the results
+  getURL(path) - returns a string containing the contents of the url. nil on failure, with a secondary result containing some basic info on why
+  postURL(path, data) - posts the given data to the path and returns the results
 
 
 CustomType class (Object)
@@ -3459,8 +3629,8 @@ The custom type is an convertor of raw data, to a human readable interpretation.
 global functions
   registerCustomTypeLua(typename, bytecount, bytestovaluefunction, valuetobytesfunction, isFloat, isString)
     Registers a Custom type based on lua functions
-    The bytes to value function should be defined as "function bytestovalue (b1,b2,b3,b4)" and return an integer as result
-    The value to bytes function should be defined as "function valuetobytes (integer)" and return the bytes it should write
+    The bytes to value function should be defined as "function bytestovalue (b1,b2,b3,b4,...,address)" and return an integer,float or string as result
+    The value to bytes function should be defined as "function valuetobytes (value)" and return the bytes it should write in a table
 
     returns the Custom Type object
 
@@ -3476,12 +3646,14 @@ properties
   name: string
   functiontypename: string
   CustomTypeType: TCustomTypeType - The type of the script
+  InternalOnly: boolean - when true it won't show up in the interface as a selectable custom type, but it can still be used for scans, structure dissect, memory records, etc...
   script: string - The custom type script
   scriptUsesFloat: boolean - True if this script interprets it's user side values as float
+  scriptUsesString: boolean
 
 methods
-  byteTableToValue({bytetable},Address Optional)
-  valueToByteTable(value, Address Optional)
+  byteTableToValue({bytetable},Address Optional) : return an int, float or string depending on if scriptUsesFloat or scriptUsesString is set
+  valueToByteTable(value, Address Optional) - return a byte array containing the bytes of the given value.  Value can be an integer, float, or string
 
 TFrmTracer class (Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 
@@ -3498,7 +3670,7 @@ properties
       referencedAddress: integer - address the code references
       referencedData: bytearray - The bytes of the referenced data at the time of tracing
       context: contexttable - the state of the cpu when this instruction got executed (contains registers(EAX/RAX, ...), floating points(FP) and XMM values
-      hasStackSnapshot: boolean - set to true if there is a stack entry      
+      hasStackSnapshot: boolean - set to true if there is a stack entry
       selected: boolean - Set to true if the entry is selected
 
     }
@@ -3510,7 +3682,7 @@ methods
 
 
 
-TfrmUltimap2 class(Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object) 
+TfrmUltimap2 class(Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 getUltimap2(): TfrmUltimap2 - Returns the ultimap2 form, nil if not open
 
 properties
@@ -3518,7 +3690,7 @@ properties
 methods
   isInList(address): boolean,count - returns true if the current address is in the list of addresses. In case of true, it also returns the count value (up to 255)
 
-TfrmCodeFilter class(Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object) 
+TfrmCodeFilter class(Inheritance: Form->ScrollingWinControl->CustomControl->WinControl->Control->Component->Object)
 getCodeFilter(): TfrmCodeFilter - Returns the codefilter form
 
 properties
@@ -3535,7 +3707,7 @@ properties
   AfterDisconnect: function(sender)
   BeforeConnect: function(sender)
   BeforeDisconnect: function(sender)
-  
+
 methods
   close(forceClose:Boolean Optional)
   open()
@@ -3546,7 +3718,7 @@ properties
   Connected: Boolean - Sewt this to true to activate the connection. (turns back to false on failure)
   DatabaseName: string
   KeepConnection: Boolean
-  Params: Strings 
+  Params: Strings
   TransactionCount: integer readonly
 
 methods
@@ -3567,7 +3739,7 @@ methods
   getTableNames() : Returns a counted table with all tablenames
 
 
-SQLite3Connection class(Inheritance: SQLConnection->Database->CustomConnection->Component->Object) 
+SQLite3Connection class(Inheritance: SQLConnection->Database->CustomConnection->Component->Object)
 createSQLite3Connection(owner) - creates an SQLite3Connection object
 setSQLiteLibraryName(pathwithdllname)- Lets you set the path to the sqlite3.dll in case it's not .\win*\sqlite3.dll
 
@@ -3577,7 +3749,7 @@ methods
   dropDB()
   getInsertID(): integer
 
-ODBCConnection class(Inheritance: SQLConnection->Database->CustomConnection->Component->Object) 
+ODBCConnection class(Inheritance: SQLConnection->Database->CustomConnection->Component->Object)
 createODBCConnection(owner) - creates an ODBCConnection object
 properties
   DatabaseName: string - Name of the odbc connection
@@ -3605,7 +3777,7 @@ properties
     caRollbackRetaining
 
 methods
-  commit()  
+  commit()
   commitRetaining()
   rollback()
   rollbackRetaining()
@@ -3623,12 +3795,12 @@ properties
   AsInteger
   AsNumber
   AsString
-  Text  
+  Text
   Size
   Precision
   IsNull: boolean
 
-   
+
 methods
 
 
@@ -3652,10 +3824,10 @@ properties
   AsInteger
   AsNumber
   AsString
-  Text  
+  Text
   Size
   IsNull: boolean
-  
+
 methods
 
 
@@ -3686,7 +3858,7 @@ properties
   IsUniDirectional: boolean READONLY
   RecordCount: integer READONLY
   RecNo: integer
-  
+
   FieldValues[fieldname]: something
   Filter: string
   Filtered: boolean
@@ -3727,7 +3899,7 @@ methods
   prior()
   refresh()
   updateCursorPos()
-  updateRecord() 
+  updateRecord()
 
 
 
@@ -3752,7 +3924,7 @@ properties
 
 methods
   applyUpdates(MaxErrors Optional)
-  cancelUpdates()  
+  cancelUpdates()
   loadFromStream(stream)
   saveToStream(stream)
   loadFromFile(filename)
@@ -3760,14 +3932,14 @@ methods
   createDataset()
 
 
-CustomSQLQuery class (Inheritance: CustomBufDataset->DBDataset->Dataset->Component->Object) 
+CustomSQLQuery class (Inheritance: CustomBufDataset->DBDataset->Dataset->Component->Object)
 properties
   prepared: boolean READONLY
   SQLConnection: SQLConnection
   SQLTransaction: SQLTransaction
 
 
-      
+
 methods
   prepare()
   unprepare()
@@ -3778,7 +3950,7 @@ methods
 
 
 
-SQLQuery class (Inheritance: CustomSQLQuery->CustomBufDataset->DBDataset->Dataset->Component->Object) 
+SQLQuery class (Inheritance: CustomSQLQuery->CustomBufDataset->DBDataset->Dataset->Component->Object)
 createSQLQuery(owner)
 properties
   Database: Database
@@ -3801,7 +3973,7 @@ properties
   UpdateSQL: stringlist
   DeleteSQL: stringlist
   RefreshSQL: stringlist
-  Options: string - set of [sqoKeepOpenOnCommit, sqoAutoApplyUpdates, sqoAutoCommit, 
+  Options: string - set of [sqoKeepOpenOnCommit, sqoAutoApplyUpdates, sqoAutoCommit,
       sqoCancelUpdatesOnRefresh, sqoRefreshUsingSelect]
 
 
@@ -3823,7 +3995,7 @@ RemoteThread class(Inheritance: -)
 createRemoteThread(address, parameter)
 
 properties
-  Result : The 32-bit value returned by the thread 
+  Result : The 32-bit value returned by the thread
 
 methods
   waitForThread(timeout OPTIONAL) : Waits for the thread to finish. Timeout is time in milliseconds. If nil, the timeout it infinite. If 0, it returns without wait
@@ -3837,7 +4009,7 @@ properties:
   loaded: boolean - true if successfuly mapped
   exports: Table containing all exports
   entryPoint: integer - address of the entrypoint
-  
+
 
 WriteLog class(Inheritence: -)
 The writelog is the log that keeps all writes (when enabled)
@@ -3845,7 +4017,7 @@ getWriteLog() : Gets the current log
 
 properties
   status: boolean
-  logsize: integer 
+  logsize: integer
 
 methods
   getLog(): table - Returns an indexed table with the write logs. each entry has a table with the fields: address, original and new
@@ -3864,7 +4036,7 @@ enumModuleList(DomainHandle) : table - Returns an indexed table containing infor
 enumTypeDefs(ModuleHandle) : table - Returns an indexed table containing information about all TypeDefs (classes) . Each entry is build up as {TypeDefToken, Name, Flags, Extends}
 getTypeDefMethods(ModuleHandle, TypedefToken) : table - Returns a table containing all the methods in the specified typedef. Each entry is build up as {MethodToken, Name, Attributes, ImplementationFlags, ILCode, NativeCode, SecondaryNativeCode[]: Integer)
 getTypeDefParent(ModuleHandle, TypedefToken): {ModuleHandle, TypedefToken}
-getTypeDefData(ModuleHandle, TypedefToken) : table - Returns a table containing all the fields in the specified typedef.  {ObjectType, ElementType, CountOffset, ElementSize, FirstElementOffset, ClassName, Fields[]{Offset, FieldType, Name} }
+getTypeDefData(ModuleHandle, TypedefToken) : table - Returns a table containing all the fields in the specified typedef.  {ObjectType, ElementType, CountOffset, ElementSize, FirstElementOffset, ClassName, Fields[]{Offset, FieldType, Name, Address (if static)} }
 getMethodParameters(ModuleHandle, MethodDefToken): table - Returns a table containing all the parameters of the for method. {Name, CType}
 getAddressData(address): table - Queries a specific address and returns information about it, assuming it is a valid object. It contains the following data: {StartAddress, ObjectType, ElementType, CountOffset, ElementSize, FirstElementOffset, ClassName, Fields[]{Offset, FieldType, Name} }
 
@@ -3885,7 +4057,7 @@ properties
   PlotPointColor: integer - Sets the default color for points
   BlockBackground: integer - Color of the diagramBlocks
   BackgroundColor: integer - Color of the diagram background
-  ArrowStyles: string - can be one or more of the following between [ and ] : 
+  ArrowStyles: string - can be one or more of the following between [ and ] :
                           asOrigin : There will be an arrow at the point of origin
                           asDestination : There will be an arrow at the destination
                           asPoints: There will be an arrow at plot point locations
@@ -3904,7 +4076,7 @@ properties
   AllowUserToChangeAttachPoints: boolean - If true(default) will allow the user to move move the point where a line connects to the block by dragging it
   ScrollX: integer - The horizontal scroll
   ScrollY: integer - The vertical scroll
-  Zoom: float - The zoom level to use 
+  Zoom: float - The zoom level to use
 
 
 
@@ -3918,7 +4090,7 @@ methods
          Block: DiagramBlock - The block to attach to
          Side: integer - One of the blockside typedefs: dbsTop=0, dbsLeft=1, dbsRight=2, dbsBottom=3, dbsTopLeft=4, dbsTopRight=5, dbsBottomLeft=6, dbsBottomRight=7
          Position: integer - Position on the provided side based on the center. Only for Sides 0 to 3
-      } 
+      }
 
   saveAsImage(filenamepng): saves the current display as an PNG image
   saveToFile(filename): Saves the state of the diagram to a file
@@ -3926,11 +4098,11 @@ methods
   saveToStream(stream): Saves the state of the diagram to a stream
   loadFromStream(stream): loads the state of the diagram from a stream
   getObjectAt({x,y}): Returns the object at this position. nil if nothing
-  
+
 
 
 DiagramBlock class:
-The diagramBlock is a block with a header and body which can contain text (ansi escape codes supported) 
+The diagramBlock is a block with a header and body which can contain text (ansi escape codes supported)
 
 properties
   Owner: Diagram - The diagram that this block is in
@@ -3967,10 +4139,10 @@ DiagramLink class:
 Links between blocks
 
 properties
-  OriginBlock: DialogBlock - The source of the link 
+  OriginBlock: DialogBlock - The source of the link
   DestinationBlock: DialogBlock - The destination of the link
   OriginDescriptor: BlockSideDescriptorTable
-  DestinationDescriptor: BlockSideDescriptorTable   
+  DestinationDescriptor: BlockSideDescriptorTable
   PointCount: integer - The number of points in the table
   Points[index]: table{x,y} - Return a table with x,y coordinates for the point at the given index (index starts at 0)
   LineColor: integer - Color of the line , when set overrides the default
@@ -3983,9 +4155,9 @@ properties
 methods
   hasLinkToBlock(DiagramBlock): boolean - Returns true/false depending on if this link has a connection to the provided block
   reset() - Sets all custom colors sizes back to default
-  updateSide(BlockSideDescriptorTable): Updates the side of the block described by the BlockSideDescriptorTable   
+  updateSide(BlockSideDescriptorTable): Updates the side of the block described by the BlockSideDescriptorTable
   getPointIndexAt(x,y): integer - Returns the pointindex at the given x, y coordinate
-  addPoint(x,y,index OPTIONAL): creates a point. If no index is given if inside the line at that line index, else at the end of the list.  If a index is given at that specific index. 
+  addPoint(x,y,index OPTIONAL): creates a point. If no index is given if inside the line at that line index, else at the end of the list.  If a index is given at that specific index.
   removeAllPoints(): Removes all points
 
 
@@ -4000,7 +4172,20 @@ createRemoteExecutor() - creates a new remote executor
 properties
 
 methods
-  executeStub(ExecuteCodeExStub,{parameters},timeout,waittilldone) 
+  executeStub(ExecuteCodeExStub,{parameters},timeout,waittilldone)
+
+
+MarkDownViewer class(Inheritance: CustomControl->WinControl->Control->Component->Object)
+createMarkDownViewer(owner)
+
+properties
+  Lines: Strings
+
+methods
+
+
+
+
 
 CECustomButton class(Inheritance: CustomControl->WinControl->Control->Component->Object)
 A more customizable button instead of the windows theme'd button, and lets you repaint it from scratch as well
@@ -4008,7 +4193,7 @@ A more customizable button instead of the windows theme'd button, and lets you r
 createCECustomButton(owner)
 
 properties
-  ShowPrefix: boolean - Process first single '&' per line as an underscore and draw '&&' as '&'  
+  ShowPrefix: boolean - Process first single '&' per line as an underscore and draw '&&' as '&'
   BorderColor: Color  - The color of the button border
   BorderSize: integer - The thickness of the border
   ButtonColor: Color - The color of the button face
@@ -4019,38 +4204,18 @@ properties
   FocusedSize: integer - The with of the focus roundrect
   FocusElipseColor: Color - The color of the focus roundrect
   GrowFont: boolean read - When true the font will get resized till the caption fits the button
-  RoundingX: integer 
-  RoundingY: integer 
+  RoundingX: integer
+  RoundingY: integer
   CustomDrawn: boolean - Do your own drawing in the OnPaint property of the button
   FramesPerSecond: integer - If animation is used this will determine how often per second the OnPaint gets called
   ButtonAnimationSpeed: integer - If not customdrawn, this determnines how long the animations for enter/leave take
-                                                                                                                      
+
 
 methods
   startAnimatorTimer() - Starts the animator timer which will trigger an OnPaint with the speed of the current framesPerSecond property
   stopAnimatorTimer() - Stops the animator timer
 
 
-------- XML ------- 
-DOMNode class(Inheritance:)
-properties
-methods
-  writeToFile(filename)
-  writeToStream(stream)
-
-
-DOMDocument class(Inheritance: DOMNode_TopLevel->DOMNode_WithChildren->DOMNode)
-properties
-methods
-
-
-XMLDocument class(Inheritance: DOMDocument->DOMNode_TopLevel->DOMNode_WithChildren->DOMNode)
-createXMLDocument() - Creates an empty XML document
-createXMLDocumentFromFile(filename) - reads the given filename and return an XMLDocument with the parsed contents of the file
-createXMLDocumentFromStream(stream) - reads the given stream and returns an XMLDocument with the parsed contents of the stream
-
-properties
-methods
 
 VirtualTreeColumn class(Inheritance: CollectionItem->Persistent->Object):
 properties
@@ -4073,8 +4238,8 @@ properties
              coDisableAnimatedResize- Column resizing is not animated.
              coWrapCaption          - Caption could be wrapped across several header lines to fit columns width.
              coUseCaptionAlignment  - Column's caption has its own aligment.
-             coEditable             - Column can be edited                      
-    
+             coEditable             - Column can be edited
+
 methods
 
 VirtualTreeColunmns class:
@@ -4089,7 +4254,7 @@ properties
   AutoSizeIndex: integer - When Options contains hoAutoResize this determines which column will be resized on resize of the control
   AutoResize: boolean - shortcut to access the hoAutoResize flag in Options
   MainColumn: integer - Column index to draw the treepart in.  (e.g: column0 is not visible)
-  Columns: VirtualTreeColunmns  
+  Columns: VirtualTreeColunmns
   Options: set(string) - Options is a comma seperated string which can be one of the following:
               hoAutoResize            - Adjust a column so that the header never exceeds the client width of the owner control.
               hoColumnResize          - Resizing columns with the mouse is allowed.
@@ -4107,9 +4272,9 @@ properties
               hoDisableAnimatedResize - Disable animated resize for all columns.
               hoHeightResize          - Allow resizing header height via mouse.
               hoHeightDblClickResize  - Allow the header to resize itself to its default height.
-              hoHeaderClickAutoSort   - Clicks on the header will make the clicked column the SortColumn or toggle sort direction if it already was the sort column             
+              hoHeaderClickAutoSort   - Clicks on the header will make the clicked column the SortColumn or toggle sort direction if it already was the sort column
 
-  
+
 methods
 
 
@@ -4117,9 +4282,9 @@ StringTreeOptions class:
 properties
     AnimationOptions: comma seperated string containing one or more of:
            toAnimatedToggle           - Expanding and collapsing a node is animated (quick window scroll).
-           toAdvancedAnimatedToggle   - Do some advanced animation effects when toggling a node.        
+           toAdvancedAnimatedToggle   - Do some advanced animation effects when toggling a node.
 
-    AutoOptions: comma seperated string containing one or more of: 
+    AutoOptions: comma seperated string containing one or more of:
            toAutoDropExpand           - Expand node if it is the drop target for more than a certain time.
            toAutoExpand               - Nodes are expanded (collapsed) when getting (losing) the focus.
            toAutoScroll               - Scroll if mouse is near the border while dragging or selecting.
@@ -4133,7 +4298,7 @@ properties
            toAutoChangeScale          - Change default node height automatically if the system's font scale is set to big fonts.
            toAutoFreeOnCollapse       - Frees any child node after a node has been collapsed (HasChildren flag stays there).
            toDisableAutoscrollOnEdit  - Do not center a node horizontally when it is edited.
-           toAutoBidiColumnOrdering   - When set then columns (if any exist) will be reordered from lowest index to highest index and vice versa when the tree's bidi mode is changed.          
+           toAutoBidiColumnOrdering   - When set then columns (if any exist) will be reordered from lowest index to highest index and vice versa when the tree's bidi mode is changed.
 
     MiscOptions: comma seperated string containing one or more of:
            toAcceptOLEDrop            - Register tree as OLE accepting drop target
@@ -4152,7 +4317,7 @@ properties
            toNodeHeightDblClickResize - Allows to reset a node's height to FDefaultNodeHeight via a double click.
            toEditOnClick              - Editing mode can be entered with a single click
            toEditOnDblClick           - Editing mode can be entered with a double click
-           toReverseFullExpandHotKey  - Used to define Ctrl+'+' instead of Ctrl+Shift+'+' for full expand (and similar for collapsing)  
+           toReverseFullExpandHotKey  - Used to define Ctrl+'+' instead of Ctrl+Shift+'+' for full expand (and similar for collapsing)
 
     PaintOptions: comma seperated string containing one or more of:
            toHideFocusRect            - Avoid drawing the dotted rectangle around the currently focused node.
@@ -4177,7 +4342,7 @@ properties
            toFixedIndent              - Draw the tree with a fixed indent.
            toUseExplorerTheme         - Use the explorer theme if run under Windows Vista (or above).
            toHideTreeLinesIfThemed    - Do not show tree lines if theming is used.
-           toShowFilteredNodes        - Draw nodes even if they are filtered out.              
+           toShowFilteredNodes        - Draw nodes even if they are filtered out.
 
     SelectionOptions: comma seperated string containing one or more of:
            toDisableDrawSelection     - Prevent user from selecting with the selection rectangle in multiselect mode.
@@ -4191,12 +4356,12 @@ properties
            toCenterScrollIntoView     - Center nodes vertically in the client area when scrolling into view.
            toSimpleDrawSelection      - Simplifies draw selection, so a node's caption does not need to intersect with the selection rectangle.
            toAlwaysSelectNode         - If this flag is set to true, the tree view tries to always have a node selected. This behavior is closer to the Windows TreeView and useful in Windows Explorer style applications.
-           toRestoreSelection         - Set to true if upon refill the previously selected nodes should be selected again. The nodes will be identified by its caption only.     
+           toRestoreSelection         - Set to true if upon refill the previously selected nodes should be selected again. The nodes will be identified by its caption only.
 
     StringOptions: comma seperated string containing one or more of:
            toSaveCaptions             - If set then the caption is automatically saved with the tree node, regardless of what is saved in the user data.
            toShowStaticText           - Show static text in a caption which can be differently formatted than the caption but cannot be edited.
-           toAutoAcceptEditChange     - Automatically accept changes during edit if the user finishes editing other then VK_RETURN or ESC. If not set then changes are cancelled.    
+           toAutoAcceptEditChange     - Automatically accept changes during edit if the user finishes editing other then VK_RETURN or ESC. If not set then changes are cancelled.
 
 methods
 
@@ -4211,8 +4376,8 @@ properties
   OnPaintText: function(sender, canvas, node, column, texttype) - called when the text is about to be painted. Use this to change the canvas font colors or do some background painting
   OnDrawText: function(sender, canvas, node, column, celltext, cellrect): defaultdraw - called when text is being painted. return true if you wish the normal painting to happen besides your own, false if you wish to do it all yourself
   OnFreeNode: function(sender, node) - Called when a node gets deleted
-  OnInitNode: function(sender, parentnode, node, initialStates) : initialStates - Called when a node gets created. Return the initialStates set (string) to set it's state. initialStates can be a comma seperated string containing one or more of:     ivsDisabled, ivsExpanded, ivsHasChildren, ivsMultiline, ivsSelected,ivsFiltered, ivsReInit 
-  TreeOptions: StringTreeOptions 
+  OnInitNode: function(sender, parentnode, node, initialStates) : initialStates - Called when a node gets created. Return the initialStates set (string) to set it's state. initialStates can be a comma seperated string containing one or more of:     ivsDisabled, ivsExpanded, ivsHasChildren, ivsMultiline, ivsSelected,ivsFiltered, ivsReInit
+  TreeOptions: StringTreeOptions
   FullRowSelect: boolean - Shortcut to TreeOptions->SelectionOptions->toFullRowSelect
   FocusedNode: node - gets/sets the focused node
   FocusedColumn: integer - gets/sets the focused column index
@@ -4247,7 +4412,7 @@ methods
 
   deleteNode(node)  - Deletes the given node
   deleteSelectedNodes() - Deletes all selected nodes
-  
+
   getNodeData(node) : bytetable- returns the data of the node as a bytetable
   setNodeData(node, bytetable) - sets the data of the node using a bytetable
   getNodeDataAsInteger(node):integer - returns the node data interpreted as a single integer
@@ -4259,7 +4424,7 @@ methods
   getNextSibling(node): node - gets the next sibling
   getNodeLevel(node): integer - gets the level at which this node resided (it does this by calling getNodeParent until it hits nil)
 
-GDBServerDebuggerIntaace functions: (only functional when using the gdb server debugger interface)
+GDBServerDebuggerInterface functions: (only functional when using the gdb server debugger interface)
   gdb_connected(): returns true when connected
   gdb_stopped(): returns true if the target is suspended by gdb
   gdb_break(): sends a ctrl+c to the gdb server which tells it to stop the target
@@ -4267,14 +4432,14 @@ GDBServerDebuggerIntaace functions: (only functional when using the gdb server d
   gdb_getcurrentstopreason(): returns the current stopreason.  Nil if not stopped
   gdb_setCurrentInstructionpointer(address)
   gdb_getCurrentInstructionpointer(address)
-  
+
 
 
 ----CEServer----
 connectToCEServer(hostname,port) - Connects to the given host and port. On success, most commands subsequent will be handled by the server. Like processlist, memory reading, etc...
 isConnectedToCEServer(): boolean - returns true if currently connected to a ceserver
 getCEServerPath(): string - returns the path where ceserver is located on the target
-getCEServerInterface(): returns a ceserverInterface object 
+getCEServerInterface(): returns a ceserverInterface object
 
 CEServerInterface class:
 properties
@@ -4284,7 +4449,7 @@ properties
 methods
   getOptionList(): table - returns an indexed table with all available options. Each table entry contains: optname, parentoptname, optdescription, acceptablevalues, currentvalue, optiontype(0=not an option, just a label, 1=bool, 2=int, 3=float, 4=double, 5=text)
   getCurrentPath(): Returns the current working path
-  setCurrentPath(): Changes the current working path 
+  setCurrentPath(): Changes the current working path
   enumFiles(path OPTIONAL): Returns an indexed list describing the contents of the given path.  It constists of tables containing 'name' and 'type'.  Type can be : DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR, DT_BLK, DT_REG, DT_LNK, DT_SOCK, DT_WHT
 
   createDir(path): Create the provided path
@@ -4293,11 +4458,13 @@ methods
   getFile(path, stream) : reads a file from the given path and stores it in the provided stream object
   getFilePart(path, stream, startoffset, length) : reads a file from the given path and stores it in the provided stream object. lets you specify the start offset and number of bytes to read
   putFile(path, stream) : creates a file at the given path with the contents of the stream object
+  executeCode(address, ...) : executes code by using a ptrace intercept in the target process. ... are the parameters as integers. Returns the return value of the code, or nil on error
   getLoadModuleError(): Returns a string that explains why the last module injection failed
 
 ce lua extensions:
 string table:
-split(character) -> table of strings separated by character  
+split(character) -> table of strings separated by character
 endsWith('string') : boolean - Returns true if the string ends with the given string
 startsWith('string') : boolean - Returns true if the string starts with the given string
 
+```

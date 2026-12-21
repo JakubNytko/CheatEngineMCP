@@ -1,0 +1,83 @@
+{
+  "id": "ce-dissect-structures",
+  "title": "Cheat Engine: Dissect Data/Structures",
+  "category": "cheat-engine",
+  "summary": "Reconstructing C/C++ object layouts in memory using CE structure dissection, RTTI class identification, alignment rules, multi-instance comparison, and persistent structure definitions.",
+  "source": {
+    "title": "Help File: Dissect data/structures",
+    "url": "https://wiki.cheatengine.org/index.php?title=Help_File:Dissect_data/structures",
+    "publisher": "Cheat Engine Wiki"
+  },
+  "tags": [
+    "structures",
+    "dissect-structure",
+    "rtti",
+    "vtable",
+    "offsets",
+    "alignment",
+    "classes",
+    "reverse-engineering"
+  ],
+  "related_tools": [
+    "dissect_structure",
+    "inspect_address",
+    "diff_instances",
+    "get_rtti_classname",
+    "read_memory",
+    "read_pointer",
+    "compare_memory",
+    "create_structure",
+    "get_structure_by_name",
+    "add_element_to_structure",
+    "get_structure_elements",
+    "export_structure_to_xml",
+    "delete_structure"
+  ],
+  "sections": [
+    {
+      "id": "structure-dissection-basics",
+      "title": "Auto-Guessing Object Layouts",
+      "content": "Given the base address of a struct or C++ object (typically found from a base register like RCX/RBX/RSI in an accessing instruction), dissect_structure(address, size) invokes CE's Structure.autoGuess heuristic to classify each offset as pointer, float, 4-byte integer, string, or nested pointer based on bit patterns and valid memory range checks.",
+      "key_points": [
+        "Offset +0x00 of a polymorphic C++ object almost always holds the vtable pointer (pointing into a read-only .rdata section of a module).",
+        "Call get_rtti_classname(address) on any object with a vtable to recover its MSVC/GCC class name directly.",
+        "Start with size=256 or 512 bytes, then expand once you know the object's extent."
+      ]
+    },
+    {
+      "id": "alignment-and-type-heuristics",
+      "title": "Struct Alignment, Padding, and Type Clues",
+      "content": "MSVC/x64 aligns fields to their natural size (4-byte int/float on 4-byte boundary, 8-byte pointer/double on 8-byte boundary), leaving uninitialized or zero padding bytes between smaller and larger fields. Heuristic clues: three consecutive floats in similar ranges are often a 3D vector (X, Y, Z); a pointer followed by size and capacity integers often represents std::vector or a dynamic array; a 16-byte buffer + length + capacity is often MSVC std::string (SSO).",
+      "key_points": [
+        "Pointer values in x64 user-mode typically lie between 0x0000000000010000 and 0x00007FFFFFFFFFFF.",
+        "IEEE-754 floats for typical game values (0.1..10000.0) have high bytes around 0x3D..0x46; small integers have high bytes 0x00.",
+        "Auto-guess is heuristic — confirm field types by watching how values change during gameplay or by reading the instructions that access each offset."
+      ]
+    },
+    {
+      "id": "persistent-structures",
+      "title": "Building and Exporting Named Structures",
+      "content": "Once key fields are verified, document them in Cheat Engine's global structure list using create_structure(name), add_element_to_structure(structure_id, name, offset, type), and export_structure_to_xml(structure_id) so definitions can be shared or reused across sessions.",
+      "key_points": [
+        "Supported element types: byte, word, dword, qword, float, single, double, string, aob, bytearray, pointer.",
+        "Compare two instances (e.g. player vs. enemy) via compare_memory() or side-by-side dissect_structure() to isolate differentiating fields."
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Reversing an Unknown C++ Object",
+      "steps": [
+        "Obtain the object base pointer from a breakpoint/DBVM hit (e.g. RCX/RBX).",
+        "Run get_rtti_classname(base_addr) to identify the C++ class name if RTTI is present.",
+        "Run dissect_structure(base_addr, size=512) to inspect auto-guessed fields and live values.",
+        "Follow promising pointer fields recursively with read_pointer() + get_rtti_classname().",
+        "Record confirmed fields with create_structure() and add_element_to_structure()."
+      ]
+    }
+  ],
+  "pitfalls": [
+    "autoGuess can misclassify packed bitfields or floats near 0 as 4-byte integers — always cross-check against disassembly (e.g. movss/addss confirms float, movsd confirms double).",
+    "Dissecting an invalid or freed heap pointer produces garbage; confirm the address is readable via get_memory_protection() first."
+  ]
+}

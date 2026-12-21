@@ -1,0 +1,49 @@
+# Cheat Engine MCP Bridge
+
+> Three-tier Model Context Protocol (MCP) bridge (`v12.0.0`, wire pipe `\\.\pipe\CE_MCP_Bridge_v99`) that lets AI coding agents drive Cheat Engine on Windows to inspect, scan, disassemble, debug, and automate target processes. Exposes 191 MCP tools (189 Cheat Engine + 2 local Python knowledge tools) and 10 built-in Cheat Engine / Windows reference topics via MCP Resources.
+
+## Quick Facts
+- MCP stdio supports `2026-07-28` discovery and direct requests plus `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25` initialization. Tool JSON is available as text and `structuredContent.result`. Inspect `isError` before using it.
+- Version: `12.0.0` (wire pipe: `\\.\pipe\CE_MCP_Bridge_v99`, 4-byte LE length prefix + UTF-8 JSON-RPC 2.0, 32 MiB frame cap)
+- Tools: 191 MCP tools (`MCP_Server/mcp_cheatengine.py`) = 189 Lua-backed CE tools + 2 local offline knowledge tools (`search_knowledge`, `get_knowledge_topic`), filterable via `CE_MCP_TOOL_GROUPS` (`triage`, `re`, `safe`, `readonly`, or group names)
+- Prompts: 3 `@mcp.prompt()` workflow templates (`workflow_find_and_trace_value`, `workflow_pointer_walkback`, `workflow_author_cheat_table`)
+- Lua handlers: 196 `commandHandlers` entries in `MCP_Server/ce_mcp_bridge.lua` (189 Lua-backed names + 7 legacy/convenience aliases)
+- Resources: `ce://knowledge/index`, `ce://knowledge/topic/{topic_id}`, `ce://knowledge/category/{category}`, `ce://knowledge/tool/{tool_name}` + 10 static topic resources
+- Default security profile: `CE_MCP_PROFILE=analyze` (8 capability flags: `allow_memory_write`, `allow_table_modify`, `allow_gui_input`, `allow_kernel`, `allow_shell`, `allow_lua_exec`, `allow_injection`, `allow_fs_write`, enforced on both Python and Lua sides; `ping().security_policy` reports active Lua flags)
+- Packaging & CI: `pyproject.toml` (extras `[windows]`, `[dev]`; console scripts `ce-mcp-server`, `ce-tcp-relay`, `ce-mcp-check`) and `.github/workflows/ci.yml` (Windows/Linux Python 3.11 & 3.12 + Lua 5.3)
+- Python dependencies: `anyio>=4.9`, `mcp>=2.4,<3` (Python 3.11+, SDK-managed modern and legacy stdio), `pywin32>=306` (Windows named pipe / TCP relay only)
+
+## Key Entry Points
+- [MCP_Server/mcp_cheatengine.py](MCP_Server/mcp_cheatengine.py): Python `CEMCPServer` server, SDK-managed LF framing, security gates, `ToolAnnotations`, Named Pipe & TCP clients, Knowledge Resources/tools, `CE_MCP_TOOL_GROUPS` filtering
+- [MCP_Server/ce_mcp_bridge.lua](MCP_Server/ce_mcp_bridge.lua): Self-contained Cheat Engine Lua bridge (`PipeWorker` thread + `thread.synchronize`, pure-Lua JSON codec, `commandHandlers`, `cleanupZombieState`, `CE_MCP_SECURITY`)
+- [MCP_Server/bridge_policy.py](MCP_Server/bridge_policy.py) shares policy resolution between server and diagnostic.
+- [MCP_Server/bridge_protocol.py](MCP_Server/bridge_protocol.py): Shared wire constants (`PIPE_NAME`, `MAX_FRAME_SIZE_BYTES`, `PIPE_CHUNK_SIZE`) and framing/RPC-error helpers
+- [MCP_Server/ce_tcp_relay.py](MCP_Server/ce_tcp_relay.py): Optional Windows TCP-to-Named-Pipe relay (supports `--tls-cert`, `--tls-key`, `--token-file`, `--pipe-timeout`) for WSL, containers, Linux/macOS, or remote MCP servers
+- [MCP_Server/knowledge/registry.py](MCP_Server/knowledge/registry.py): Lazy-loaded TF-IDF knowledge registry reading `MCP_Server/knowledge/topics/*.json`
+- [check-connection.py](check-connection.py) delegates to [check_connection.py](MCP_Server/check_connection.py) for the read-only MCP handshake (`--offline`) and live CE `ping` diagnostic CLI
+- [bridge-panel.py](bridge-panel.py): Local Tkinter diagnostics UI (`bridge-panel.cmd`)
+
+## Documentation
+- [README.md](README.md): Project overview, quickstart, and documentation map
+- [docs/README.md](docs/README.md): Documentation hub
+- [docs/getting-started.md](docs/getting-started.md): Prerequisites, installation, Cheat Engine setup, client configs (Claude, Cursor, Codex), verification
+- [docs/architecture.md](docs/architecture.md): Three-tier design, wire protocol, SDK-managed stdio, Lua threading, retry policy, knowledge registry
+- [docs/configuration.md](docs/configuration.md): Environment variables (`CE_MCP_*`), security profiles, `CE_MCP_SECURITY`, `CE_MCP_TOOL_GROUPS`, TCP relay CLI flags
+- [docs/tools-and-resources.md](docs/tools-and-resources.md): Complete 191-tool catalog by group, 7 Lua aliases, MCP Knowledge Resources, pagination, error code enum
+- [docs/workflows.md](docs/workflows.md): Value scanning, pointer walk-back, address triage/diffing, cheat table authoring, TCP relay
+- [docs/development.md](docs/development.md): Adding MCP tools and knowledge topics, conventions, unit markers, running offline/live/Lua tests
+- [docs/troubleshooting-and-security.md](docs/troubleshooting-and-security.md): BSOD prevention, debugger precautions, dual-sided security, restricted Lua sandbox, common issues
+
+## Deep Reference & Agent Guides
+- [CLAUDE.md](CLAUDE.md): Authoritative codebase invariants and contribution rules for AI agents
+- [AGENTS.md](AGENTS.md): Quick-start guidance and Codex TOML configuration
+- [docs/reference/AI_Guide_MCP_Server_Implementation.md](docs/reference/AI_Guide_MCP_Server_Implementation.md): Source map for bridge contracts, CE bindings and tests
+- [docs/reference/MCP_Bridge_Command_Reference.md](docs/reference/MCP_Bridge_Command_Reference.md): Signatures, result fields and selected examples for all 191 MCP tools
+- [docs/reference/CE_LUA_Documentation.md](docs/reference/CE_LUA_Documentation.md): Offline Cheat Engine 7.7 Lua API reference
+- [docs/reference/Pointer_Tools_Design.md](docs/reference/Pointer_Tools_Design.md): Operand parser, one-level pointer scans and chain validation
+
+## Verification Commands
+- Offline contract & security tests (no CE required): `python -m unittest discover -s MCP_Server/tests -v`
+- Offline MCP negotiation check: `python check-connection.py --offline`
+- Offline Lua Unit 24 tests: `lua MCP_Server/test_pointer_parse.lua`
+- Live CE connection and integration tests on a disposable target only (the suite writes memory): `python check-connection.py` and `python MCP_Server/test_mcp.py`
