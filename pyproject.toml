@@ -35,9 +35,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/miscusi-peek/cheatengine-mcp-bridge"
-Repository = "https://github.com/miscusi-peek/cheatengine-mcp-bridge"
-Documentation = "https://github.com/miscusi-peek/cheatengine-mcp-bridge/blob/main/docs/README.md"
+Homepage = "https://github.com/JakubNytko/CheatEngineMCP"
+Repository = "https://github.com/JakubNytko/CheatEngineMCP"
+Documentation = "https://github.com/JakubNytko/CheatEngineMCP/blob/main/docs/README.md"
 
 [project.scripts]
 ce-mcp-server = "mcp_cheatengine:mcp.run"
