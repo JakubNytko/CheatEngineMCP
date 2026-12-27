@@ -874,6 +874,8 @@ class TestLuaBridgeStaticInvariants(unittest.TestCase):
         self.assertIsNotNone(create_thread_m)
         self.assertIn("entry.done = true", create_thread_m.group(1))
         self.assertIn("not existing.done and existing.thread", create_thread_m.group(1))
+        self.assertIn("function getValidOpenedProcessID()", self.lua_src)
+        self.assertIn("pid == 0xFFFFFFFF", self.lua_src)
         # Ensure _checkWriteResult is declared AFTER local function toHex for Lua lexical scope
         self.assertGreater(
             self.lua_src.find("local function _checkWriteResult("),

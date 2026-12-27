@@ -58,7 +58,7 @@ When `allow_lua_exec = true` and `allow_shell = false`, `ce_mcp_bridge.lua` exec
 ## Troubleshooting
 
 ### Cheat Engine says `"too many local variables"`
-Load the script from disk via `File -> Execute Script` or `dofile([[...\MCP_Server\ce_mcp_bridge.lua]])` instead of pasting the entire file into a Cheat Table script.
+Load the script from disk using `Table -> Show Cheat Table Lua Script` (`Ctrl + Alt + L`) and `dofile([[...\MCP_Server\ce_mcp_bridge.lua]])` -> **Execute script** instead of pasting the entire file into a Cheat Table script.
 
 ### MCP client cannot connect (`BRIDGE_UNAVAILABLE`)
 Check these in order:

@@ -71,7 +71,7 @@
     }
   ],
   "pitfalls": [
-    "Pasting the entire ce_mcp_bridge.lua source into a Cheat Table script can hit Lua's 200-local limit or GUI editor limits; always load via File -> Execute Script or dofile(...).",
+    "Pasting the entire ce_mcp_bridge.lua source into a Cheat Table script can hit Lua's 200-local limit or GUI editor limits; always load from disk via Table -> Show Cheat Table Lua Script (Ctrl+Alt+L) and dofile(...).",
     "Calling CE GUI or memory APIs from a raw worker thread without synchronize() can crash Cheat Engine.",
     "Blocking inside evaluate_lua (e.g. long sleep() or modal dialog) stalls CE's main thread and causes MCP tool timeouts (CE_MCP_TIMEOUT)."
   ]

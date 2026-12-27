@@ -20,7 +20,7 @@ python check-connection.py --offline
 python MCP_Server/test_mcp.py
 ```
 
-Loading the Lua side in Cheat Engine: `File -> Execute Script -> open MCP_Server/ce_mcp_bridge.lua -> Execute`. Some CE builds expose this through `Table -> Show Cheat Table Lua Script`; in that case execute `dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])` instead of pasting the full bridge. Success log: `[MCP v12.0.0] MCP Server Listening on: CE_MCP_Bridge_v99`. Re-executing the script invokes `_G.__CE_MCP_BRIDGE_STOP` / `StopMCPBridge` at the top of the file before allocating fresh `serverState`, so reloading waits for cleanup of previous worker threads, breakpoints, DBVM watches, scans, and MDL handles.
+Loading the Lua side in Cheat Engine: press `Ctrl + Alt + L` (or `Table -> Show Cheat Table Lua Script`), paste `dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])`, and click **Execute script** (do not paste the full bridge into the editor). On builds that expose a standalone script loader, `File -> Execute Script` inside the Lua script window also works. Success log: `[MCP v12.0.0] MCP Server Listening on: CE_MCP_Bridge_v99`. Re-executing the script invokes `_G.__CE_MCP_BRIDGE_STOP` / `StopMCPBridge` at the top of the file before allocating fresh `serverState`, so reloading waits for cleanup of previous worker threads, breakpoints, DBVM watches, scans, and MDL handles.
 
 Offline contract tests live in `MCP_Server/tests/` (Python `unittest`, compatible with `pytest`) and `MCP_Server/test_pointer_parse.lua`. `test_mcp.py` is the live end-to-end integration script talking to the Named Pipe.
 

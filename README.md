@@ -53,7 +53,7 @@ python check-connection.py --offline
 
 With the full catalog, expect 191 tools, 11 resources and an empty `missing_tools` list. For an existing SDK 1.x installation, follow the [upgrade guide](docs/getting-started.md#upgrading-from-sdk-1x). For a client outside Windows, see [TCP relay setup](docs/workflows.md#5-using-the-tcp-relay-wsl-containers-remote-hosts).
 
-1. In Cheat Engine, use **File → Execute Script** to run [ce_mcp_bridge.lua](MCP_Server/ce_mcp_bridge.lua) from disk. [Getting started](docs/getting-started.md) also covers the Lua console and editable installs.
+1. In Cheat Engine, press **`Ctrl + Alt + L`** (or click **Table -> Show Cheat Table Lua Script**), paste `dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])`, and click **Execute script**. [Getting started](docs/getting-started.md) also covers editable installs and alternative setups.
 2. [Configure your MCP client](docs/getting-started.md#step-3-configure-your-mcp-client) to run [mcp_cheatengine.py](MCP_Server/mcp_cheatengine.py) with the same Python environment. Restart the client.
 3. Call `ping` from your client. For a separate local check, run `python check-connection.py` or open `bridge-panel.cmd`. Check `security_policy_match` as well as connectivity. A process ID of zero means no target is attached.
 

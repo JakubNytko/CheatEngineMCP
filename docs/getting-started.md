@@ -73,16 +73,15 @@ See [Using the TCP Relay](workflows.md#5-using-the-tcp-relay-wsl-containers-remo
 ## Step 2: Load the Lua Bridge in Cheat Engine
 
 1. Launch **Cheat Engine**. (Enable DBVM in Cheat Engine settings if you plan to use DBVM tools.)
-2. Load `MCP_Server/ce_mcp_bridge.lua` using one of the following methods:
-   - **Preferred:** `File` -> `Execute Script` -> select `MCP_Server/ce_mcp_bridge.lua` -> `Execute`.
-   - **Alternative (if `File -> Execute Script` is unavailable):** Open `Table` -> `Show Cheat Table Lua Script`, paste the single line below, and click `Execute script`:
+2. Load `MCP_Server/ce_mcp_bridge.lua` from disk:
+   - Press `Ctrl + Alt + L` (or open `Table` -> `Show Cheat Table Lua Script`), paste the single line below, and click `Execute script`:
 
 ```lua
 dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])
 ```
 
 > [!IMPORTANT]
-> Always load `ce_mcp_bridge.lua` from disk via `File -> Execute Script` or `dofile(...)`. Do **not** paste the entire file into a Cheat Table script, or Cheat Engine may fail with a Lua local-variable limit error.
+> Always load `ce_mcp_bridge.lua` from disk via `dofile(...)` (or `File -> Execute script` inside the Lua script window). Do **not** paste the entire file into a Cheat Table script, or Cheat Engine may fail with a Lua local-variable limit error.
 
 3. Confirm the Lua Engine output prints:
 

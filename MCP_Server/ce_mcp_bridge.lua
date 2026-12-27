@@ -207,11 +207,14 @@ local function toHexLow32(num)
     return toHex(num & 0xFFFFFFFF)
 end
 
-local function _checkWriteResult(ok, res, addr)
+local function _checkWriteResult(ok, res, addr, requireTrue)
     if not ok then
         return { success = false, error = "Write failed: " .. tostring(res), address = toHex(addr), error_code = "INTERNAL_ERROR" }
     end
     if res == false then
+        return { success = false, error = "Write failed (memory may be read-only or unmapped)", address = toHex(addr), error_code = "CE_API_ERROR" }
+    end
+    if requireTrue and res ~= true then
         return { success = false, error = "Write failed (memory may be read-only or unmapped)", address = toHex(addr), error_code = "CE_API_ERROR" }
     end
     return nil
@@ -408,9 +411,19 @@ local function parseAddress(input)
     return addr, nil
 end
 
+-- Treat nil, 0, negative values, and CE 7.7's 0xFFFFFFFF unattached sentinel as no attached process.
+function getValidOpenedProcessID()
+    if type(getOpenedProcessID) ~= "function" then return 0 end
+    local ok, pid = pcall(getOpenedProcessID)
+    if not ok or type(pid) ~= "number" or pid <= 0 or pid == 0xFFFFFFFF then
+        return 0
+    end
+    return pid
+end
+
 local function requireProcess()
     -- Returns (true, nil) if a process is attached; (false, errorTable) otherwise.
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return false, { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
     return true, nil
@@ -975,11 +988,12 @@ function ops.elapsed(start)
 end
 
 function ops.target()
-    return {pid=getOpenedProcessID() or 0, handle=getOpenedProcessHandle(), generation=serverState.generation}
+    return {pid=getValidOpenedProcessID(), handle=getOpenedProcessHandle(), generation=serverState.generation}
 end
 
 function ops.matches(t)
-    return t and t.pid ~= 0 and t.pid == getOpenedProcessID() and t.handle == getOpenedProcessHandle()
+    local pid = getValidOpenedProcessID()
+    return t and t.pid ~= 0 and pid ~= 0 and t.pid == pid and t.handle == getOpenedProcessHandle()
 end
 
 function ops.id()
@@ -1110,7 +1124,7 @@ function cmd_get_process_info(params)
         pcall(reinitializeSymbolhandler)
     end
     
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if pid and pid > 0 then
         -- Get modules using the same logic as enum_modules (with AOB fallback)
         local modules = enumModules(pid)
@@ -1184,7 +1198,7 @@ function cmd_get_process_info(params)
 end
 
 function cmd_enum_modules(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     local modules = enumModules(pid)  -- Try with PID first
     
     -- If that fails, try without PID
@@ -2046,7 +2060,7 @@ function cmd_write_integer(params)
         return { success = false, error = "Unknown type: " .. tostring(vtype), error_code = "INVALID_PARAMS" }
     end
 
-    local writeErr = _checkWriteResult(ok, res, addr)
+    local writeErr = _checkWriteResult(ok, res, addr, true)
     if writeErr then return writeErr end
 
     return { success = true, address = toHex(addr), value = value, type = vtype }
@@ -2081,7 +2095,7 @@ function cmd_write_string(params)
     if not str then return { success = false, error = "No string provided", error_code = "INVALID_PARAMS" } end
     
     local ok, res = pcall(writeString, addr, str, wide)
-    local writeErr = _checkWriteResult(ok, res, addr)
+    local writeErr = _checkWriteResult(ok, res, addr, true)
     if writeErr then return writeErr end
     
     return { success = true, address = toHex(addr), length = #str, wide = wide }
@@ -2943,7 +2957,8 @@ end
 
 function cmd_ping(params)
     ops.refreshTarget()
-    local attached = (getOpenedProcessID() or 0) > 0
+    local pid = getValidOpenedProcessID()
+    local attached = pid > 0
     local ok, dbvm = pcall(dbvm_initialized)
     local driverOk, driver = pcall(dbk_initialized)
     local archOk, arch = pcall(function() if attached then return targetIs64Bit() end end)
@@ -2956,7 +2971,7 @@ function cmd_ping(params)
         success = true,
         version = VERSION,
         timestamp = os.time(),
-        process_id = getOpenedProcessID() or 0,
+        process_id = pid,
         message = "CE MCP Bridge v" .. VERSION .. " alive",
         security_policy = {
             profile = BRIDGE_SECURITY.profile,
@@ -3677,7 +3692,7 @@ function cmd_dbk_get_cr4(params)
 end
 
 function cmd_read_process_memory_cr3(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -3709,7 +3724,7 @@ end
 function cmd_write_process_memory_cr3(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "CR3 memory writing")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -3737,7 +3752,7 @@ end
 function cmd_map_memory(params)
     local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Kernel memory mapping")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
@@ -3769,7 +3784,7 @@ end
 function cmd_unmap_memory(params)
     local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Kernel memory unmapping")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
@@ -3810,7 +3825,7 @@ function cmd_dbk_writes_ignore_write_protection(params)
 end
 
 function cmd_get_physical_address_cr3(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
@@ -5518,7 +5533,7 @@ end
 function cmd_copy_memory(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory copying")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local src = params.source
@@ -5548,7 +5563,7 @@ function cmd_copy_memory(params)
 end
 
 function cmd_compare_memory(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local addr1 = params.addr1
@@ -5580,7 +5595,7 @@ end
 function cmd_write_region_to_file(params)
     local blocked = _checkSecurity("allow_fs_write", "CE_MCP_ALLOW_FS_WRITE", "Writing memory regions to disk")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local addr = params.address
@@ -5607,7 +5622,7 @@ end
 function cmd_read_region_from_file(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Writing file contents into process memory")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local filename = params.filename
@@ -5630,7 +5645,7 @@ function cmd_read_region_from_file(params)
 end
 
 function cmd_md5_memory(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local addr = params.address
@@ -5667,7 +5682,7 @@ end
 function cmd_create_section(params)
     local blocked = _checkSecurity("allow_kernel", "CE_MCP_ALLOW_KERNEL", "Creating kernel memory sections")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error_code = "NO_PROCESS", error = "No process attached" } end
 
     local size = params.size
@@ -5684,7 +5699,7 @@ end
 function cmd_map_view_of_section(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Mapping memory sections")
     if blocked then return blocked end
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then return { success = false, error = "No process attached", error_code = "NO_PROCESS" } end
 
     local handle = params.handle
@@ -5825,7 +5840,7 @@ function cmd_enable_kernel_symbols(params)
 end
 
 function cmd_get_symbol_info(params)
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
     local name = params.name
@@ -5851,7 +5866,7 @@ function cmd_get_symbol_info(params)
 end
 
 function cmd_get_module_size(params)
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
     local module_name = params.module_name
@@ -5890,7 +5905,7 @@ end
 -- ============================================================================
 
 local function u11_guard()
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return false, { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
@@ -6306,7 +6321,7 @@ local DEBUGGER_INTERFACE_CURRENT_NAME = {
 }
 
 function cmd_debug_process(params)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
@@ -6356,7 +6371,7 @@ end
 
 -- Calls fn() with no args, guarded by a NO_PROCESS check. Returns {success}.
 local function callWithProcessGuard(fn)
-    local pid = getOpenedProcessID()
+    local pid = getValidOpenedProcessID()
     if not pid or pid == 0 then
         return { success = false, error_code = "NO_PROCESS", error = "No process attached" }
     end
@@ -6590,7 +6605,7 @@ end
 function cmd_allocate_memory(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Memory allocation")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6627,7 +6642,7 @@ end
 function cmd_free_memory(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Freeing memory")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6650,7 +6665,7 @@ end
 function cmd_allocate_shared_memory(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Shared memory allocation")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6676,7 +6691,7 @@ function cmd_allocate_shared_memory(params)
 end
 
 function cmd_get_memory_protection(params)
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6707,7 +6722,7 @@ end
 function cmd_set_memory_protection(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Changing memory protection")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6737,7 +6752,7 @@ end
 function cmd_full_access(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Changing memory protection")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6763,7 +6778,7 @@ end
 function cmd_allocate_kernel_memory(params)
     local blocked = _checkSecurity("allow_memory_write", "CE_MCP_ALLOW_MEMORY_WRITE", "Kernel memory allocation")
     if blocked then return blocked end
-    if (getOpenedProcessID() or 0) == 0 then
+    if getValidOpenedProcessID() == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
 
@@ -6898,15 +6913,20 @@ function cmd_create_process(params)
 end
 
 function cmd_get_opened_process_id(params)
-    local ok, pid = pcall(getOpenedProcessID)
-    if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(pid) } end
-    if not pid or pid == 0 then
+    if type(getOpenedProcessID) ~= "function" then
+        return { success = false, error_code = "CE_API_UNAVAILABLE", error = "getOpenedProcessID unavailable" }
+    end
+    local pid = getValidOpenedProcessID()
+    if pid == 0 then
         return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
     end
     return { success = true, process_id = pid }
 end
 
 function cmd_get_opened_process_handle(params)
+    if getValidOpenedProcessID() == 0 then
+        return { success = false, error = "No process attached", error_code = "NO_PROCESS" }
+    end
     local ok, handle = pcall(getOpenedProcessHandle)
     if not ok then return { success = false, error_code = "CE_API_ERROR", error = tostring(handle) } end
     return { success = true, handle = toHex(handle or 0) }
