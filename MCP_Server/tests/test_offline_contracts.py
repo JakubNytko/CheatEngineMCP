@@ -101,8 +101,17 @@ class _FakeBridgeClient(srv.CEBridgeClient):
         raise AssertionError(f"Unknown test step: {step}")
 
 
-class TestToolParityAndAnnotations(unittest.TestCase):
+class _ToolDispatchTestCase(unittest.TestCase):
     def setUp(self):
+        # The imported server outlives each test. Give each case its own
+        # default burst and never depend on elapsed time for a refill.
+        budget = srv.ToolBudget(16, 32, clock=lambda: 0.0)
+        self.enterContext(mock.patch.object(srv.mcp, "_budget", budget))
+
+
+class TestToolParityAndAnnotations(_ToolDispatchTestCase):
+    def setUp(self):
+        super().setUp()
         self.py_src = (MCP_DIR / "mcp_cheatengine.py").read_text(encoding="utf-8")
         self.lua_src = (MCP_DIR / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
 
@@ -221,10 +230,7 @@ class TestToolParityAndAnnotations(unittest.TestCase):
             })
 
 
-class TestSecurityProfilesAndGates(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(mock.patch.object(srv.mcp, "_budget", srv.ToolBudget(1000, 1000)))
-
+class TestSecurityProfilesAndGates(_ToolDispatchTestCase):
     def _run_tool(self, tool_name, arguments, env_overrides=None):
         clean_keys = [
             "CE_MCP_PROFILE",
@@ -444,7 +450,7 @@ class TestSecurityProfilesAndGates(unittest.TestCase):
             )
 
 
-class TestBoundedOperations(unittest.TestCase):
+class TestBoundedOperations(_ToolDispatchTestCase):
     def test_preset_membership_and_retries(self):
         for group, count in (("triage", 38), ("re", 109), ("safe", 122), ("readonly", 92)):
             names = srv._resolve_allowed_tools(group)
@@ -536,7 +542,7 @@ class TestBoundedOperations(unittest.TestCase):
                 send.assert_called_once_with("export_table_xml", {})
 
 
-class TestRetryAndDecodingSafety(unittest.TestCase):
+class TestRetryAndDecodingSafety(_ToolDispatchTestCase):
     def test_non_idempotent_command_never_retries_after_write(self):
         client = _FakeBridgeClient([
             ("read_error", ConnectionError("pipe dropped while reading response")),
@@ -1069,7 +1075,7 @@ class TestSharedBridgeProtocol(unittest.TestCase):
             self.assertTrue(proto.parse_bool_env("_CE_TEST_BOOL", True))
 
 
-class TestKnowledgeSystem(unittest.TestCase):
+class TestKnowledgeSystem(_ToolDispatchTestCase):
     EXPECTED_SOURCE_URLS = {
         "https://wiki.cheatengine.org/index.php?title=Tutorials:Cheat_Engine_Tutorial_Guide_x64",
         "https://wiki.cheatengine.org/index.php?title=Cheat_Engine:Memory_Scanning",
