@@ -50,6 +50,21 @@ Run the [offline tests](development.md) from the repository root. The [wire suit
 
 To enable the independent schema checks, set `CE_MCP_SCHEMA_FILE` to a local copy of the [dated JSON schema](https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json) and install `rfc3986-validator` and `uri-template` for format checks. The test verifies SHA-256 `5f1f428cc8902fd3c3ecacf35dba3c1befe968a37767cc5e25d035764981f039` and validates both response envelopes and concrete results. [CI](../.github/workflows/ci.yml) runs the minimum SDK on Python 3.11 and the currently resolved 2.x SDK on Python 3.12.
 
+### GitHub Actions results
+
+[Run 7](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281) passed all five jobs on [`511e21e`](https://github.com/JakubNytko/CheatEngineMCP/commit/511e21e66e58c03ee5fbb122d578c93a0872412c). Each Python job on Ubuntu skipped 15 Windows-only cases. Both Windows jobs ran all 15.
+
+| Runner | Python | MCP SDK and types | Passed | Skipped | Failed |
+|---|---|---|---:|---:|---:|
+| [Windows](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281/job/161353515106) | 3.11.9 | 2.4.0 | 89 | 0 | 0 |
+| [Windows](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281/job/161353515087) | 3.12.10 | 2.4.1 | 89 | 0 | 0 |
+| [Ubuntu](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281/job/161353515216) | 3.11.18 | 2.4.0 | 74 | 15 | 0 |
+| [Ubuntu](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281/job/161353515138) | 3.12.16 | 2.4.1 | 74 | 15 | 0 |
+
+All four Python jobs passed dependency checks and wire validation against the dated schema. The offline diagnostics negotiated 2026-07-28 with 191 tools by default, 38 in `triage` and 92 in `readonly`. The installed wheel reported 191 tools from outside the checkout. The [Lua 5.3 job](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179564281/job/161353514821) passed 625 bridge checks and 53 pointer checks. Live CE verification ran separately on Windows.
+
+[Run 5](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52178975623) passed with Node.js 20 deprecation warnings. Updating checkout and Python setup to v6 cleared the warnings. [Run 6 on Ubuntu 3.11](https://github.com/JakubNytko/CheatEngineMCP/actions/runs/52179304374/job/161352667075) exposed a timing-dependent failure in the mocked `write_integer` test. Independent tests shared the server's request budget. A fixed clock reproduced the exhaustion. [Dispatch tests](../MCP_Server/tests/test_offline_contracts.py) now start each case with a fresh 32-call burst and a fixed clock. Production rate limits are unchanged.
+
 ### Local results
 
 The Python runs used the dated schema above. The Windows suite includes real loopback sockets and named-pipe test doubles. Linux runs used isolated x86-64 Alpine guests with a 6.12 kernel. The Python 3.11 guest used Alpine's 3.11 package on the same base as the 3.12 guest.
@@ -75,4 +90,4 @@ The default, `triage` and `readonly` offline diagnostics passed on both Linux ru
 
 ### Remaining limits
 
-The live checks cover a single trusted operator and a disposable x64 target. They do not establish multi-user isolation, external network exposure, deployment certificate management, host approval behavior or coverage of the eight skipped operations. The local matrix does not cover hosted CI, Ubuntu, WSL or macOS. The input adapter relies on SDK 2.4 internals for descriptor isolation and dispatch. Rerun the raw suite before adopting another SDK. Follow the [live test precautions](development.md#4-live-integration-tests-requires-cheat-engine--attached-process) for any repeat run.
+The live checks cover a single trusted operator and a disposable x64 target. They do not establish multi-user isolation, external network exposure, deployment certificate management, host approval behavior or coverage of the eight skipped operations. WSL and macOS remain untested. The input adapter relies on SDK 2.4 internals for descriptor isolation and dispatch. Rerun the raw suite before adopting another SDK. Follow the [live test precautions](development.md#4-live-integration-tests-requires-cheat-engine--attached-process) for any repeat run.
