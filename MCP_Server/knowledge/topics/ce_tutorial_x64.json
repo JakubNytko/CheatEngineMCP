@@ -41,9 +41,9 @@
       "title": "Progressive x64 Reverse-Engineering Steps",
       "content": "The Cheat Engine x64 tutorial teaches a repeatable progression for locating and controlling dynamic game/application state: (1) Exact 4-byte integer scans for visible counters, (2) Unknown initial value + decreased/increased scans for bars without numeric displays, (3) Float/Double scans with range or rounded comparisons for health/ammo/coordinates, (4) Code finding via write watchpoints to locate the instruction modifying a dynamic address, (5) Code injection to replace or augment behavior instead of freezing a dynamic address, (6) Single- and multi-level pointer resolution back to static module bases, and (7) Shared-code filtering when one instruction updates both player and enemy objects.",
       "key_points": [
-        "Always check architecture first with get_process_info() — x64 uses 8-byte pointers (QWORD) and RIP-relative addressing.",
+        "Always check architecture first with get_process_info(): x64 uses 8-byte pointers (QWORD) and RIP-relative addressing.",
         "Dynamic heap addresses change across restarts; either resolve a static pointer chain or patch/hook the code that accesses the value.",
-        "When a UI shows a rounded integer (e.g. '100'), the underlying float may be 99.7 or 100.4 — use scan_option='between' instead of exact float equality."
+        "When a UI shows a rounded integer (e.g. '100'), the underlying float may be 99.7 or 100.4; use scan_option='between' instead of exact float equality."
       ]
     },
     {

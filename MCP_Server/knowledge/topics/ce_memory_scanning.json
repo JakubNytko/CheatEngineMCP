@@ -83,7 +83,7 @@
     }
   ],
   "pitfalls": [
-    "Floating-point values displayed as integers in UI are rarely exact; exact float scans often miss them — use 'between' (e.g. '99,101') or 'unknown' + 'decreased'.",
+    "Floating-point values displayed as integers in UI are rarely exact; exact float scans often miss them; use 'between' (e.g. '99,101') or 'unknown' + 'decreased'.",
     "Some games store values encrypted/obfuscated (XOR'd, multiplied by 8, or split across fields); if exact scans fail, fall back to 'unknown' + 'changed'/'unchanged'.",
     "CRITICAL BSOD PREVENTION: Ensure CE Settings -> Extra -> 'Query memory region routines' is DISABLED when DBVM or anti-cheat is active."
   ]

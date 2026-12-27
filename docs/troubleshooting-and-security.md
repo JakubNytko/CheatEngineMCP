@@ -22,7 +22,8 @@
 ### Dual-Sided Policy Enforcement
 Security gates are enforced independently on **both** `MCP_Server/mcp_cheatengine.py` and `MCP_Server/ce_mcp_bridge.lua`:
 - Default profile is `CE_MCP_PROFILE=analyze`: target memory writes (`allow_memory_write`), table/structure/symbol edits (`allow_table_modify`), and pure-ASM AutoAssembler are allowed, while host shell (`allow_shell`), Lua execution (`allow_lua_exec`), code injection/compilation & injection AA directives (`allow_injection`: `{$c}`, `{$ccode}`, `loadlibrary(`, `createthread(`, `createthreadandwait(`, `loadbinary(`), host GUI/input synthesis (`allow_gui_input`), kernel/section mapping (`allow_kernel`), and filesystem writes (`allow_fs_write`) are **blocked** (`PERMISSION_DENIED`).
-- Under `CE_MCP_PROFILE=readonly`, all 8 capability flags default to `false` (including `allow_memory_write`, `allow_table_modify`, `allow_gui_input`, `allow_kernel`).
+- Under `CE_MCP_PROFILE=readonly`, all 8 capability flags default to `false` (including `allow_memory_write`, `allow_table_modify`, `allow_gui_input`, `allow_kernel`). Note that read-only host clipboard and filesystem metadata tools (`read_clipboard`, `file_exists`, `get_file_list`, `get_directory_list`, `get_file_version`, `md5_file`) remain ungated; use `CE_MCP_TOOL_GROUPS=re` or `CE_MCP_TOOL_GROUPS=triage` to hide the `fs` and `gui` tool groups when not needed.
+- `load_table` inspects `.CT` XML before calling `loadTable()` whenever `allow_lua_exec` or `allow_injection` is disabled: tables containing non-empty `<LuaScript>` blocks, unclosed `<LuaScript` tags, embedded `{$lua}`/`{$c}`/`{$ccode}`/`LoadLibrary`/`CreateThread`/`LoadBinary` directives inside `<AssemblerScript>`, or `.cetrainer` files are blocked with `PERMISSION_DENIED`.
 - To enable any blocked capability, you must opt in on **both** the MCP server environment and Cheat Engine (via environment variables or the Lua global `CE_MCP_SECURITY` table before loading `ce_mcp_bridge.lua`).
 - Inspect active Lua-side flags at any time via `ping().security_policy`, or run `python check-connection.py` to compare Python-side and Lua-side policies automatically.
 
@@ -43,13 +44,13 @@ When `allow_lua_exec = true` and `allow_shell = false`, `ce_mcp_bridge.lua` exec
 
 ## Known Limitations
 
-- **Relay contention** — Requests share one pipe. A request that waits five seconds for the relay lock receives `-32000` (`BRIDGE_BUSY`). Check for a long-running operation before retrying.
+- **Relay contention:** Requests share one pipe. A request that waits five seconds for the relay lock receives `-32000` (`BRIDGE_BUSY`). Check for a long-running operation before retrying.
 - **32 MiB wire frame cap:** Individual request or response frames larger than 32 MiB (`MAX_FRAME_SIZE_BYTES`) fail with `BRIDGE_PROTOCOL_ERROR`. Use pagination (`offset`/`limit`) or smaller `read_memory` sizes (for reads > 4096 bytes, `include_bytes` defaults to `false` to avoid serialization stalls).
 - **Shared CE state.** Use a single trusted operator per CE instance. Avoid interleaving workflows that change the target or scans. A timeout or cancelled request can leave a command running. Check state before retrying.
 - **Configuration.** Tool-group filtering controls visibility. An entirely unknown group selection exposes all registrations. An invalid profile falls back to `analyze`, which allows memory writes and table changes. Review both policies in the live diagnostic and restrict access to trusted clients.
 
 - **`pointer_rescan` GUI limitation:** Cheat Engine's `pointer_rescan` opens CE's GUI window rather than returning programmatic results. Use the Unit 24 pointer walk-back tools (`analyze_pointer_access` + `validate_pointer_chains`) instead.
-- **Standalone Lua tests** — CI uses Lua 5.3 and loads only Unit 24. Running the full bridge requires Cheat Engine APIs.
+- **Standalone Lua tests:** CI uses Lua 5.3 and loads only Unit 24. Running the full bridge requires Cheat Engine APIs.
 - **Windows-only Cheat Engine host:** Cheat Engine and `ce_mcp_bridge.lua` require Windows. Native pipe transport also requires Windows (`pywin32`); non-Windows MCP clients must use `CE_MCP_TRANSPORT=tcp`.
 
 ---

@@ -59,7 +59,7 @@ There is no code generator; `MCP_Server/ce_mcp_bridge.lua` and `MCP_Server/mcp_c
 
 1. **Implement the Lua handler in `MCP_Server/ce_mcp_bridge.lua`:**
    - Declare a global function `function cmd_<name>(params) ... end` inside a unit section marker (`-- >>> BEGIN UNIT-NN <Title> <<<` ... `-- >>> END UNIT-NN <<<`).
-   - Do **not** declare `cmd_*` handlers as top-level `local` functions — Cheat Engine's Lua compiler fails once a single chunk exceeds 200 local variables (enforced by `test_top_level_local_count_below_lua_200_limit`).
+   - Do **not** declare `cmd_*` handlers as top-level `local` functions: Cheat Engine's Lua compiler fails once a single chunk exceeds 200 local variables (enforced by `test_top_level_local_count_below_lua_200_limit`).
    - Register `<name> = cmd_<name>` in the `commandHandlers` table.
    - If the tool mutates state or accesses host capabilities, enforce `_checkSecurity(...)` on the Lua side.
    - If the tool allocates long-lived resources (breakpoints, watches, scans, MDLs), add teardown logic to `cleanupZombieState` / `StopMCPBridge`.
@@ -194,7 +194,7 @@ The diagnostic compares the profile and all eight boolean flags. Missing or malf
 
 GitHub Actions runs on pushes to main or master, pull requests and manual dispatch.
 - **Python matrix (`windows-latest` & `ubuntu-latest`, Python 3.11 & 3.12):** installs `MCP_Server/requirements.txt` (Windows) or `MCP_Server/requirements-tcp.txt` (Linux), runs `python -m unittest discover -s MCP_Server/tests -v`, checks `python check-connection.py --offline` with the default, `triage` and `readonly` presets, then checks the wheel and installed diagnostic outside the source directory.
-- **Lua 5.3 job (`ubuntu-latest`):** installs `lua5.3` and runs `lua5.3 MCP_Server/test_pointer_parse.lua`.
+- **Lua 5.3 job (`ubuntu-latest`):** installs `lua5.3` and runs `lua5.3 MCP_Server/test_pointer_parse.lua` and `lua5.3 MCP_Server/test_bridge_contracts.lua`.
 
 ---
 

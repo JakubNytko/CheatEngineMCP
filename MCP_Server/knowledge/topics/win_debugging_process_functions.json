@@ -4,7 +4,7 @@
   "category": "windows-debugging",
   "summary": "Win32 process debugging architecture: OpenProcess access rights, ReadProcessMemory/WriteProcessMemory, DebugActiveProcess, thread context & DR0-DR7 debug registers, and anti-debug considerations.",
   "source": {
-    "title": "Process Functions for Debugging — Win32 Debugging",
+    "title": "Process Functions for Debugging (Win32 Debugging)",
     "url": "https://learn.microsoft.com/en-us/windows/win32/debug/process-functions-for-debugging",
     "publisher": "Microsoft Learn"
   },

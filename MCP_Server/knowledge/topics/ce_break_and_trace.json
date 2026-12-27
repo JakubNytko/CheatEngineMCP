@@ -56,7 +56,7 @@
     {
       "id": "debugger-interfaces",
       "title": "Cheat Engine Debugger Interfaces",
-      "content": "debug_process(interface) selects the debugging backend: 0=default, 1=Windows native debugger (standard Win32 debug API, sets PEB BeingDebugged), 2=VEH debugger (Vectored Exception Handler injected into target — avoids OS debugger attachment), 3=Kernel debugger (DBK driver), 4=DBVM hypervisor debugger. Check current state with debug_is_debugging() and debug_get_current_debugger_interface().",
+      "content": "debug_process(interface) selects the debugging backend: 0=default, 1=Windows native debugger (standard Win32 debug API, sets PEB BeingDebugged), 2=VEH debugger (Vectored Exception Handler injected into target; avoids OS debugger attachment), 3=Kernel debugger (DBK driver), 4=DBVM hypervisor debugger. Check current state with debug_is_debugging() and debug_get_current_debugger_interface().",
       "key_points": [
         "Use an already configured VEH interface for isolated hardware tests.",
         "Per-thread breakpoints (debug_set_breakpoint_for_thread) isolate a single worker thread when multiple threads hit the same address.",
@@ -69,7 +69,7 @@
       "content": "Non-breaking hardware breakpoints log register snapshots (and optional stack frames) into an in-memory buffer retrieved with get_breakpoint_hits(id, clear=True). For paused breakpoints, inspect or modify registers with debug_get_context(extra_regs=True) / debug_set_context(), and resume with debug_continue('run' | 'step_into' | 'step_over'). Always remove breakpoints or stop DBVM watches when finished.",
       "key_points": [
         "Hardware data watchpoints must be aligned to their size (e.g., 4-byte watchpoint on a 4-byte-aligned address).",
-        "On x86/x64, a data watchpoint fires AFTER the accessing instruction executes, so RIP points to the NEXT instruction — inspect the preceding instruction via disassemble()."
+        "On x86/x64, a data watchpoint fires AFTER the accessing instruction executes, so RIP points to the NEXT instruction; inspect the preceding instruction via disassemble()."
       ]
     }
   ],
@@ -87,7 +87,7 @@
   ],
   "pitfalls": [
     "Only 4 hardware breakpoint slots (DR0-DR3) exist per thread; always remove unused breakpoints with remove_breakpoint() or clear_all_breakpoints().",
-    "Setting a DBVM watch with whole_page=True on a busy heap page can cause severe target slowdown — keep whole_page=False and specify exact size.",
+    "Setting a DBVM watch with whole_page=True on a busy heap page can cause severe target slowdown; keep whole_page=False and specify exact size.",
     "Never leave modal dialogs or paused threads hanging without calling debug_continue() or unpause_process()."
   ]
 }

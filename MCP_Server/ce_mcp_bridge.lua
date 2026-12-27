@@ -50,7 +50,7 @@ local serverState = {
 local function _envBool(name, defaultVal)
     local v = os and os.getenv and os.getenv(name)
     if v == nil or v == "" then return defaultVal end
-    v = tostring(v):lower()
+    v = tostring(v):match("^%s*(.-)%s*$"):lower()
     if v == "1" or v == "true" or v == "yes" then return true end
     if v == "0" or v == "false" or v == "no" then return false end
     return defaultVal
@@ -348,7 +348,7 @@ SCAN_OPTION_NAMES = "exact, unknown, between, bigger, smaller, increased, increa
 -- NOTE: "unknown initial value" (soUnknownValue) first scans store candidates
 -- per-region (fs_advanced / REGION file header). TFoundList.getCount() returns 0
 -- in that mode and the addresses are NOT individually enumerable (GetAddressOnly
--- returns nothing), so the authoritative count is the total scanned addresses —
+-- returns nothing), so the authoritative count is the total scanned addresses:
 -- every scanned address is a potential match. UNKNOWN_SCAN_NOTE is attached by the
 -- result readers so clients don't mistake the empty result list for a failed scan.
 UNKNOWN_SCAN_NOTE = "Unknown initial value scan: candidates are stored per-region and are not individually enumerable. Run a next_scan to narrow them down."
@@ -394,13 +394,13 @@ function resolveScanInputs(scanOpt, value, value2)
 end
 
 -- ============================================================================
--- SHARED HELPERS (Unit 5 refactor — used by multiple cmd_* handlers)
+-- SHARED HELPERS (Unit 5 refactor, used by multiple cmd_* handlers)
 -- ============================================================================
 -- >>> BEGIN UNIT-05 Shared helpers <<<
 
 local function parseAddress(input)
     -- Accepts string hex ("0x140001000"), symbol ("game.exe+1000"), or integer.
-    -- Returns (address, error) — address nil if invalid.
+    -- Returns (address, error); address nil if invalid.
     if type(input) == "number" then return input, nil end
     if type(input) ~= "string" then return nil, "address must be string or number" end
     local addr = getAddressSafe(input)
@@ -601,11 +601,17 @@ local function cleanupZombieState()
         end
     end
 
-    -- 7. Terminate any Lua threads spawned via cmd_create_thread (Unit-22)
+    -- 7. Terminate any still-running Lua threads spawned via cmd_create_thread (Unit-22)
     if serverState.lua_threads then
-        for _, t in ipairs(serverState.lua_threads) do
-            if t then
-                pcall(function() t.terminate() end)
+        for _, entry in ipairs(serverState.lua_threads) do
+            if type(entry) == "table" then
+                if not entry.done and entry.thread then
+                    pcall(function() entry.thread.terminate() end)
+                end
+                entry.done = true
+                entry.thread = nil
+            elseif entry then
+                pcall(function() entry.terminate() end)
             end
         end
         serverState.lua_threads = {}
@@ -2770,9 +2776,14 @@ function cmd_create_thread(params)
     local fn, ferr = _compileLuaChunk(code, "mcp_create_thread")
     if not fn then return { success = false, error_code = "INVALID_PARAMS", error = "Compile error: " .. tostring(ferr) } end
 
+    local entry = { thread = nil, done = false }
     local ok, threadObj = pcall(function()
         return createThread(function(thread, a)
-            return fn(thread, a)
+            local ran, res = pcall(fn, thread, a)
+            entry.done = true
+            entry.thread = nil
+            if not ran then error(res) end
+            return res
         end, arg)
     end)
 
@@ -2781,7 +2792,17 @@ function cmd_create_thread(params)
     end
     if threadObj then
         serverState.lua_threads = serverState.lua_threads or {}
-        serverState.lua_threads[#serverState.lua_threads + 1] = threadObj
+        local active = {}
+        for _, existing in ipairs(serverState.lua_threads) do
+            if type(existing) == "table" and not existing.done and existing.thread then
+                active[#active + 1] = existing
+            end
+        end
+        if not entry.done then
+            entry.thread = threadObj
+            active[#active + 1] = entry
+        end
+        serverState.lua_threads = active
     end
     _unit22_thread_counter = _unit22_thread_counter + 1
     return { success = true, thread_id = _unit22_thread_counter }
@@ -3679,7 +3700,7 @@ function cmd_read_process_memory_cr3(params)
     local ok, byteTable = pcall(readProcessMemoryCR3, cr3, addr, size)
     if not ok then return dbkNotLoadedError() end
     if not byteTable then
-        return { success = false, error = "Read failed — page may be paged out or invalid", error_code = "INVALID_ADDRESS" }
+        return { success = false, error = "Read failed: page may be paged out or invalid", error_code = "INVALID_ADDRESS" }
     end
 
     return { success = true, bytes = byteTable, size = #byteTable }
@@ -3736,7 +3757,7 @@ function cmd_map_memory(params)
     local ok, mappedAddr, mdl = pcall(mapMemory, addr, size)
     if not ok then return dbkNotLoadedError() end
     if not mappedAddr then
-        return { success = false, error_code = "CE_API_ERROR", error = "mapMemory failed — address may be invalid or DBK not loaded" }
+        return { success = false, error_code = "CE_API_ERROR", error = "mapMemory failed: address may be invalid or DBK not loaded" }
     end
 
     local key = toHex(mappedAddr)
@@ -3810,7 +3831,7 @@ function cmd_get_physical_address_cr3(params)
     local ok, phys = pcall(getPhysicalAddressCR3, cr3, va)
     if not ok then return dbkNotLoadedError() end
     if not phys then
-        return { success = false, error_code = "INVALID_ADDRESS", error = "Address not paged — virtual address may not be mapped in this CR3" }
+        return { success = false, error_code = "INVALID_ADDRESS", error = "Address not paged: virtual address may not be mapped in this CR3" }
     end
 
     return { success = true, physical_address = toHex(phys) }
@@ -4314,6 +4335,49 @@ function cmd_load_table(params)
     local filename = params.filename
     local err = unit18_check_filename(filename)
     if err then return err end
+
+    -- When Lua execution or injection is restricted, inspect table contents before loading.
+    if not BRIDGE_SECURITY.allow_lua_exec or not BRIDGE_SECURITY.allow_injection then
+        if tostring(filename):lower():match("%.cetrainer$") and not BRIDGE_SECURITY.allow_lua_exec then
+            return _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Loading .cetrainer tables")
+        end
+        local fh = io and io.open and io.open(filename, "rb")
+        if fh then
+            local maxInspectBytes = 16 * 1024 * 1024
+            local content = fh:read(maxInspectBytes + 1)
+            fh:close()
+            if content then
+                if #content > maxInspectBytes then
+                    return {
+                        success = false,
+                        error = "Table exceeds 16 MiB safety inspection limit while Lua/injection capabilities are disabled.",
+                        error_code = "PERMISSION_DENIED",
+                    }
+                end
+                local lower = content:lower():gsub("<luascript[^>]*/%s*>", "")
+                if not BRIDGE_SECURITY.allow_lua_exec then
+                    for body in lower:gmatch("<luascript[%s>][^>]*>(.-)</luascript>") do
+                        if body:find("%S") then
+                            return _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Loading cheat tables with embedded <LuaScript>")
+                        end
+                    end
+                    for body in lower:gmatch("<luascript>(.-)</luascript>") do
+                        if body:find("%S") then
+                            return _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Loading cheat tables with embedded <LuaScript>")
+                        end
+                    end
+                    local stripped = lower:gsub("<luascript>.-</luascript>", ""):gsub("<luascript%s[^>]*>.-</luascript>", "")
+                    if stripped:find("<luascript[%s>]") or stripped:find("<luascript$") then
+                        return _checkSecurity("allow_lua_exec", "CE_MCP_ALLOW_LUA_EXEC", "Loading cheat tables with unclosed <LuaScript>")
+                    end
+                end
+                for scriptBody in content:gmatch("<[Aa][Ss][Ss][Ee][Mm][Bb][Ll][Ee][Rr][Ss][Cc][Rr][Ii][Pp][Tt][^>]*>(.-)</[Aa][Ss][Ss][Ee][Mm][Bb][Ll][Ee][Rr][Ss][Cc][Rr][Ii][Pp][Tt]>") do
+                    local scriptBlocked = _checkEmbeddedLuaSecurity(scriptBody)
+                    if scriptBlocked then return scriptBlocked end
+                end
+            end
+        end
+    end
 
     local ok, cerr = pcall(loadTable, filename, params.merge or false)
     if not ok then
@@ -4920,7 +4984,7 @@ function cmd_send_window_message(params)
     return { success = true, result = result or 0 }
 end
 
--- Modal dialog — blocks the CE main thread until the user clicks OK.
+-- Modal dialog: blocks the CE main thread until the user clicks OK.
 function cmd_show_message(params)
     local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal dialogs")
     if blocked then return blocked end
@@ -4940,7 +5004,7 @@ function cmd_show_message(params)
     return { success = true }
 end
 
--- Modal dialog — blocks until the user submits or cancels.
+-- Modal dialog: blocks until the user submits or cancels.
 function cmd_input_query(params)
     local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal input dialogs")
     if blocked then return blocked end
@@ -4964,7 +5028,7 @@ function cmd_input_query(params)
     return { success = true, value = value, cancelled = false }
 end
 
--- Modal dialog — blocks until the user selects an item or cancels.
+-- Modal dialog: blocks until the user selects an item or cancels.
 function cmd_show_selection_list(params)
     local blocked = _checkSecurity("allow_gui_input", "CE_MCP_ALLOW_GUI_INPUT", "Showing modal selection dialogs")
     if blocked then return blocked end
@@ -5955,7 +6019,7 @@ function cmd_compile_cs_code(params)
         return { success = false, error = ".NET runtime or compileCS not available", error_code = "CE_API_UNAVAILABLE" }
     end
 
-    -- compileCS(text, references, coreAssembly OPTIONAL) — pass coreAssembly only when provided
+    -- compileCS(text, references, coreAssembly OPTIONAL); pass coreAssembly only when provided
     local csOk, result = pcall(compileCS, source, references, coreAssembly)
 
     if not csOk then
@@ -7610,7 +7674,7 @@ local commandHandlers = {
     set_memory_record_value  = cmd_set_memory_record_value,
     set_memory_record_active = cmd_set_memory_record_active,
     -- >>> END UNIT-18 <<<
-    -- Input Automation (Unit-17) — system-wide, no process guard required
+    -- Input Automation (Unit-17): system-wide, no process guard required
     get_pixel = cmd_get_pixel,
     get_mouse_pos = cmd_get_mouse_pos,
     set_mouse_pos = cmd_set_mouse_pos,

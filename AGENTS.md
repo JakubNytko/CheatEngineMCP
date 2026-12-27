@@ -3,11 +3,11 @@
 This file provides a fast entry point for Codex and other AI coding agents working in this repository.
 
 > **Authoritative technical guides:**
-> - [CLAUDE.md](CLAUDE.md) — Single source of truth for codebase architecture, invariants, security profiles, and contribution rules. Read this before editing `MCP_Server/mcp_cheatengine.py`, `MCP_Server/ce_mcp_bridge.lua`, or `MCP_Server/ce_tcp_relay.py`.
-> - [llms.txt](llms.txt) — Machine-readable repository index (entry points, tool/resource counts, docs map).
-> - [docs/README.md](docs/README.md) — Structured human & AI documentation hub.
-> - [Bridge source map](docs/reference/AI_Guide_MCP_Server_Implementation.md) — Connects the detailed references to code and tests.
-> - [Command reference](docs/reference/MCP_Bridge_Command_Reference.md) — Signatures, result fields and selected examples for all 191 MCP tools.
+> - [CLAUDE.md](CLAUDE.md): Single source of truth for codebase architecture, invariants, security profiles, and contribution rules. Read this before editing `MCP_Server/mcp_cheatengine.py`, `MCP_Server/ce_mcp_bridge.lua`, or `MCP_Server/ce_tcp_relay.py`.
+> - [llms.txt](llms.txt): Machine-readable repository index (entry points, tool/resource counts, docs map).
+> - [docs/README.md](docs/README.md): Structured human & AI documentation hub.
+> - [Bridge source map](docs/reference/AI_Guide_MCP_Server_Implementation.md): Connects the detailed references to code and tests.
+> - [Command reference](docs/reference/MCP_Bridge_Command_Reference.md): Signatures, result fields and selected examples for all 191 MCP tools.
 
 ## Quick Verification Commands
 

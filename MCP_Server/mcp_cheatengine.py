@@ -481,6 +481,17 @@ class CEBridgeClient:
                     remaining = self._remaining_timeout(deadline, method)
                     budget = 20000 if remaining is None else int(min(20, remaining - 1) * 1000)
                     duration = request["params"].get("duration_ms")
+                    if duration is not None and (
+                        isinstance(duration, bool)
+                        or not isinstance(duration, (int, float))
+                        or not math.isfinite(duration)
+                        or duration < 0
+                    ):
+                        return {
+                            "success": False,
+                            "error": "duration_ms must be a finite non-negative number",
+                            "error_code": "INVALID_PARAMS",
+                        }
                     if budget <= 0 or (duration is not None and duration + 50 > budget):
                         raise TimeoutError(f"Insufficient remaining time for {method}")
                     request["params"] = {**request["params"], "_budget_ms": budget}
@@ -1152,7 +1163,7 @@ def read_string(address: str, max_length: int = 256, wide: bool = False, encodin
     Args:
         address: Memory address to read from.
         max_length: Maximum number of bytes to read.
-        wide: Legacy flag — when True, overrides encoding to 'utf16le' for backward compat.
+        wide: Legacy flag: when True, overrides encoding to 'utf16le' for backward compat.
         encoding: One of 'ascii', 'utf8' (default), 'utf16le', or 'raw'.
                   'ascii': strip non-printable bytes.
                   'utf8': preserve valid UTF-8 multi-byte sequences.
@@ -1666,7 +1677,7 @@ def dbk_get_cr0() -> str:
 
 @mcp.tool()
 def dbk_get_cr3() -> str:
-    """Read Control Register 3 (CR3 — page-table base) via DBK or DBVM.
+    """Read Control Register 3 (CR3: page-table base) via DBK or DBVM.
 
     Works when either the DBK kernel driver or the DBVM hypervisor is loaded.
     Returns cr3 as a hex string.
@@ -1778,7 +1789,7 @@ def get_physical_address_cr3(cr3: str, virtual_address: str) -> str:
     """Translate a virtual address to its physical address using an explicit CR3.
 
     Unlike get_physical_address (which uses the currently attached process's CR3),
-    this function lets you walk any process's page table — useful for cross-process
+    this function lets you walk any process's page table (useful for cross-process
     physical memory analysis.
 
     Requires: DBK kernel driver or DBVM hypervisor loaded; a process must be attached.
@@ -1922,7 +1933,7 @@ def generate_code_injection_script(address: str) -> str:
     """Generate a boilerplate code-injection Auto Assembler script for an address.
 
     Requires an attached process.
-    Returns {success, script: str} — the script can be used as a starting point
+    Returns {success, script: str}; the script can be used as a starting point
     for patching code at that location.
     """
     return format_result(ce_client.send_command("generate_code_injection_script", {
@@ -2079,7 +2090,7 @@ def delete_file(filename: str) -> str:
 
     WARNING: This is a destructive operation. The file will be permanently deleted
     from disk. Path traversal sequences ('..') are blocked by the bridge. Use with
-    extreme caution — there is no undo. Requires CE_MCP_ALLOW_FS_WRITE=1 (or CE_MCP_PROFILE=full).
+    extreme caution: there is no undo. Requires CE_MCP_ALLOW_FS_WRITE=1 (or CE_MCP_PROFILE=full).
     """
     return format_result(ce_client.send_command("delete_file", {"filename": filename}))
 
@@ -2260,7 +2271,7 @@ def create_memory_record(description: str, address: str, var_type: str = "dword"
     Args:
         description: Human-readable label for the new entry.
         address: Address string (hex, symbol, or pointer expression) to watch.
-        var_type: Variable type — byte, word, dword, qword, float, double, string, bytearray (default: dword).
+        var_type: Variable type: byte, word, dword, qword, float, double, string, bytearray (default: dword).
 
     Returns JSON with: success, id, record ({id, description, address, type, value, offsets, enabled}).
     """
@@ -2321,7 +2332,7 @@ def create_pointer_record(
         description: Human-readable label for the pointer entry.
         base: Static base address or module+offset (e.g. "game.exe+0x1A2B30").
         offsets: Non-empty list of integer offsets from base to final field.
-        var_type: Variable type — byte, word, dword, qword, float, double, string, bytearray (default: dword).
+        var_type: Variable type: byte, word, dword, qword, float, double, string, bytearray (default: dword).
         parent_id: Optional ID of a group header or parent record to nest this entry under.
 
     Returns JSON with: success, id, record.
@@ -2382,7 +2393,7 @@ def set_memory_record_active(id: int, active: bool) -> str:
     return format_result(ce_client.send_command("set_memory_record_active", {"id": id, "active": active}))
 
 # >>> END UNIT-18 <<<
-# --- INPUT AUTOMATION (Unit-17) — system-wide, no process guard required ---
+# --- INPUT AUTOMATION (Unit-17): system-wide, no process guard required ---
 
 @mcp.tool()
 def get_pixel(x: int, y: int) -> str:
@@ -2482,7 +2493,7 @@ def send_window_message(handle: str, msg: int, wparam: int = 0, lparam: int = 0)
 def show_message(message: str) -> str:
     """Show a modal message dialog in Cheat Engine.
 
-    WARNING — NOT SAFE FOR AUTOMATED WORKFLOWS:
+    WARNING: NOT SAFE FOR AUTOMATED WORKFLOWS:
     This call BLOCKS the CE main thread until the user dismisses the dialog by
     clicking OK.  Do not invoke from automation that expects a timely response.
 
@@ -2494,7 +2505,7 @@ def show_message(message: str) -> str:
 def input_query(caption: str, prompt: str, default: str = "") -> str:
     """Show a modal text-input dialog in Cheat Engine and return what the user typed.
 
-    WARNING — NOT SAFE FOR AUTOMATED WORKFLOWS:
+    WARNING: NOT SAFE FOR AUTOMATED WORKFLOWS:
     This call BLOCKS the CE main thread until the user submits or cancels the dialog.
     Do not invoke from automation that expects a timely response.
 
@@ -2510,7 +2521,7 @@ def input_query(caption: str, prompt: str, default: str = "") -> str:
 def show_selection_list(caption: str, prompt: str, options: list) -> str:
     """Show a modal list-selection dialog in Cheat Engine.
 
-    WARNING — NOT SAFE FOR AUTOMATED WORKFLOWS:
+    WARNING: NOT SAFE FOR AUTOMATED WORKFLOWS:
     This call BLOCKS the CE main thread until the user picks an item or cancels.
     Do not invoke from automation that expects a timely response.
 
@@ -2853,7 +2864,7 @@ def debug_get_current_debugger_interface() -> str:
 def debug_break_thread(thread_id: int) -> str:
     """Break a specific thread by its thread ID.
 
-    The thread may not stop instantly — it must be scheduled to run first.
+    The thread may not stop instantly: it must be scheduled to run first.
     Requires the debugger to be attached. Returns {success}.
     """
     return format_result(ce_client.send_command("debug_break_thread", {"thread_id": thread_id}))
@@ -3088,7 +3099,7 @@ def allocate_memory(size: int, base_address: str | None = None, protection: str 
     Args:
         size: Number of bytes to allocate.
         base_address: Preferred base address as hex string (e.g. "0x140000000"). Optional.
-        protection: Access flags — "r" (read-only), "rw" (read-write),
+        protection: Access flags: "r" (read-only), "rw" (read-write),
                     "rx" (read-execute), "rwx" (read-write-execute, default).
 
     Returns JSON with: success, address.

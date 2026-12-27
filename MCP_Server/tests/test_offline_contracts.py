@@ -499,6 +499,17 @@ class TestBoundedOperations(unittest.TestCase):
         self.assertEqual(fake.write_calls, 0)
         self.assertFalse(fake._lock.locked())
 
+    def test_deferred_duration_ms_validation(self):
+        fake = _FakeBridgeClient([])
+        fake.timeout_seconds = 30
+        for bad in ("abc", -1, float("nan"), float("inf"), True):
+            with self.subTest(duration_ms=bad):
+                res = fake.send_command("sample_addresses", {"duration_ms": bad})
+                self.assertFalse(res["success"])
+                self.assertEqual(res["error_code"], "INVALID_PARAMS")
+        self.assertEqual(fake.write_calls, 0)
+        self.assertFalse(fake._lock.locked())
+
     def test_short_positive_scan_budget_is_forwarded(self):
         client = _FakeBridgeClient([("ok", {"result": {"success": False, "error_code": "TIMEOUT"}})])
         with mock.patch.object(client, "_remaining_timeout", return_value=1.008):
@@ -772,6 +783,51 @@ class TestTcpRelay(unittest.TestCase):
             relay.AUTH_TIMEOUT_SECONDS = old_auth_timeout
             relay.IDLE_TIMEOUT = old_idle
 
+    def test_auth_failure_map_is_bounded(self):
+        with relay._AUTH_RATE_LOCK:
+            relay._AUTH_FAILURES.clear()
+        try:
+            for i in range(relay.AUTH_RATE_LIMIT_MAX_ENTRIES + 50):
+                relay._record_auth_failure(f"10.0.{i // 256}.{i % 256}")
+            with relay._AUTH_RATE_LOCK:
+                self.assertLessEqual(len(relay._AUTH_FAILURES), relay.AUTH_RATE_LIMIT_MAX_ENTRIES)
+        finally:
+            with relay._AUTH_RATE_LOCK:
+                relay._AUTH_FAILURES.clear()
+
+    def test_client_disconnected_ignores_blocking_io_error(self):
+        with mock.patch.object(relay.select, "select", return_value=([object()], [], [])), \
+                mock.patch.object(relay.socket.socket, "recv", side_effect=BlockingIOError):
+            self.assertFalse(relay._client_disconnected(object()))
+
+    def test_exchange_with_pipe_writes_header_and_body_separately(self):
+        writes = []
+        handler = relay.RelayHandler.__new__(relay.RelayHandler)
+        handler.request = object()
+        resp_body = b'{"jsonrpc":"2.0","result":{"success":true},"id":1}'
+        resp_header = struct.pack("<I", len(resp_body))
+        with mock.patch.object(relay, "_ensure_shared_pipe", return_value=("h", "e")), \
+                mock.patch.object(relay, "write_pipe_exact", side_effect=lambda h, d, **kw: writes.append(d)), \
+                mock.patch.object(relay, "read_pipe_exact", side_effect=[resp_header, resp_body]):
+            out = handler._exchange_with_pipe(b"\x02\x00\x00\x00", b"{}")
+        self.assertEqual(writes, [b"\x02\x00\x00\x00", b"{}"])
+        self.assertEqual(out, resp_header + resp_body)
+
+    def test_relay_server_drops_connections_at_cap(self):
+        server = relay.create_relay_server("127.0.0.1", 0)
+        server.max_connections = 1
+        server._conn_semaphore = threading.BoundedSemaphore(1)
+        server._conn_semaphore.acquire()
+        try:
+            with mock.patch.object(server, "shutdown_request") as drop, \
+                    mock.patch.object(relay.socketserver.ThreadingTCPServer, "process_request") as super_proc:
+                server.process_request("fake_sock", ("127.0.0.1", 12345))
+                drop.assert_called_once_with("fake_sock")
+                super_proc.assert_not_called()
+        finally:
+            server._conn_semaphore.release()
+            server.server_close()
+
 
 class TestLuaBridgeStaticInvariants(unittest.TestCase):
     def setUp(self):
@@ -808,6 +864,16 @@ class TestLuaBridgeStaticInvariants(unittest.TestCase):
         self.assertIn("_checkEmbeddedLuaSecurity", aa_check_m.group(1))
         self.assertIn("local function _checkEmbeddedLuaSecurity(", self.lua_src)
         self.assertIn("local function _checkWriteResult(", self.lua_src)
+        self.assertIn('tostring(v):match("^%s*(.-)%s*$"):lower()', self.lua_src)
+        load_table_m = re.search(r"function cmd_load_table\(params\)(.*?)^end", self.lua_src, re.S | re.M)
+        self.assertIsNotNone(load_table_m)
+        self.assertIn("%.cetrainer$", load_table_m.group(1))
+        self.assertIn("<luascript", load_table_m.group(1))
+        self.assertIn("_checkEmbeddedLuaSecurity(scriptBody)", load_table_m.group(1))
+        create_thread_m = re.search(r"function cmd_create_thread\(params\)(.*?)^end", self.lua_src, re.S | re.M)
+        self.assertIsNotNone(create_thread_m)
+        self.assertIn("entry.done = true", create_thread_m.group(1))
+        self.assertIn("not existing.done and existing.thread", create_thread_m.group(1))
         # Ensure _checkWriteResult is declared AFTER local function toHex for Lua lexical scope
         self.assertGreater(
             self.lua_src.find("local function _checkWriteResult("),

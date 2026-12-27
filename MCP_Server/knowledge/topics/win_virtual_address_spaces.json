@@ -4,7 +4,7 @@
   "category": "windows-memory",
   "summary": "How Windows partitions virtual address space between user mode and kernel mode, canonical x64 addresses, per-process page tables (CR3), ASLR, and virtual-to-physical translation.",
   "source": {
-    "title": "Virtual Address Spaces — Windows Drivers",
+    "title": "Virtual Address Spaces (Windows Drivers)",
     "url": "https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces",
     "publisher": "Microsoft Learn"
   },
@@ -40,7 +40,7 @@
       "content": "Every Windows process has its own private user-mode virtual address space, while system space (kernel, HAL, drivers, paged/non-paged pools) is mapped into the upper half. On 32-bit Windows, user space is 2 GB (0x00000000–0x7FFFFFFF; up to 3 GB with /3GB or 4 GB under WOW64 with IMAGE_FILE_LARGE_ADDRESS_AWARE). On 64-bit Windows (x64), user space spans 128 TB (0x0000000000000000–0x00007FFFFFFFFFFF) and kernel space occupies 0xFFFF800000000000–0xFFFFFFFFFFFFFFFF. Addresses between 0x0000800000000000 and 0xFFFF7FFFFFFFFFFF are non-canonical and trigger a General Protection Fault (#GP) if dereferenced.",
       "key_points": [
         "Null-page guard: 0x00000000–0x0000FFFF (lowest 64 KB) is always unmapped to catch NULL pointer dereferences.",
-        "Valid x64 user-mode pointers almost always lie in 0x0000000000010000..0x00007FFFFFFFFFFF — use this range as a sanity filter when dissecting structures.",
+        "Valid x64 user-mode pointers almost always lie in 0x0000000000010000..0x00007FFFFFFFFFFF; use this range as a sanity filter when dissecting structures.",
         "Kernel addresses (0xFFFF...) cannot be read via standard ReadProcessMemory; they require DBK/DBVM kernel mode."
       ]
     },
@@ -50,7 +50,7 @@
       "content": "The CPU MMU translates virtual addresses to physical RAM addresses using a multi-level page table (PML4 -> PDPT -> PD -> PT on x64) rooted at the physical address stored in the CR3 control register. Each process has its own CR3, so identical virtual addresses in two different processes map to completely separate physical pages (except shared memory/DLL image pages). With DBK or DBVM loaded, dbk_get_cr3() reads the process's CR3, get_physical_address() / get_physical_address_cr3() translates VA -> PA, and read_process_memory_cr3() reads memory directly through the page table.",
       "key_points": [
         "CR3-based reads bypass user-mode/OS API hooks on ReadProcessMemory.",
-        "Physical pages can be swapped out (paged to disk) if not resident — a valid virtual address may have no physical address until touched."
+        "Physical pages can be swapped out (paged to disk) if not resident; a valid virtual address may have no physical address until touched."
       ]
     },
     {

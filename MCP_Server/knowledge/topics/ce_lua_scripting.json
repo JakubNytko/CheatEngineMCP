@@ -35,7 +35,7 @@
       "content": "Cheat Engine embeds Lua 5.3 with bindings to CE's memory, debugger, GUI (LCL), symbol handler, and kernel/DBVM subsystems. Almost all GUI and many CE API functions are NOT thread-safe and must execute on CE's main thread. Inside background threads created with createThread(), use thread.synchronize(fn) or queue(fn) to marshal work onto the main thread. All MCP cmd_* handlers already run on the main thread.",
       "key_points": [
         "Lua 5.3 enforces a hard limit of 200 local variables per chunk/function; large scripts (like ce_mcp_bridge.lua) use global or table-scoped functions to stay safely below the limit.",
-        "Lua 5.3's tonumber('0x1234', 16) returns nil when a '0x' prefix is present — strip '0x' or use getAddressSafe() / tonumber('0x1234') without base.",
+        "Lua 5.3's tonumber('0x1234', 16) returns nil when a '0x' prefix is present; strip '0x' or use getAddressSafe() / tonumber('0x1234') without base.",
         "Use getAddressSafe(expr) instead of getAddress(expr) when resolving user-supplied symbols so invalid symbols return nil instead of throwing.",
         "Use export_table_xml for a sensitive in-memory UTF-8 snapshot of up to 1 MiB. It needs no Lua execution or filesystem write permission."
       ]
@@ -71,7 +71,7 @@
     }
   ],
   "pitfalls": [
-    "Pasting the entire ce_mcp_bridge.lua source into a Cheat Table script can hit Lua's 200-local limit or GUI editor limits — always load via File -> Execute Script or dofile(...).",
+    "Pasting the entire ce_mcp_bridge.lua source into a Cheat Table script can hit Lua's 200-local limit or GUI editor limits; always load via File -> Execute Script or dofile(...).",
     "Calling CE GUI or memory APIs from a raw worker thread without synchronize() can crash Cheat Engine.",
     "Blocking inside evaluate_lua (e.g. long sleep() or modal dialog) stalls CE's main thread and causes MCP tool timeouts (CE_MCP_TIMEOUT)."
   ]

@@ -1593,7 +1593,7 @@ Result fields include `cr0`.
 
 `dbk_get_cr3()`
 
-Read Control Register 3 (CR3 — page-table base) via DBK or DBVM.
+Read Control Register 3 (CR3: page-table base) via DBK or DBVM.
 
 Result fields include `cr3`.
 
@@ -1773,7 +1773,7 @@ A timeout or cancellation can leave work running. Verify state before retrying. 
 
 `analyze_pointer_access(instruction: str, registers: dict, accessed_address: str | None=None, is_64bit: bool | None=None)`
 
-**Purpose** — Turn one captured memory access (the instruction + register snapshot from a `get_breakpoint_hits` / `poll_dbvm_watch` hit) into pointer-chain walk-back facts. Pure analysis — no process access.
+**Purpose:** Turn one captured memory access (the instruction + register snapshot from a `get_breakpoint_hits` / `poll_dbvm_watch` hit) into pointer-chain walk-back facts. Pure analysis (no process access).
 
 **Parameters**
 - `instruction` (str, required): e.g. `"mov [rcx+04],eax"`.
@@ -1781,7 +1781,7 @@ A timeout or cancellation can leave work running. Verify state before retrying. 
 - `accessed_address` (str, optional): the faulting address if known; cross-checked.
 - `is_64bit` (bool, optional): when set, adds a suggested `scan_type` (`qword`/`dword`).
 
-**Returns** — `success`, `access_type` (`register_indirect`|`indexed`|`rip_relative`|`absolute`), `base_register`, `index_register`, `scale`, `displacement`, `hex_displacement`, `struct_base`, `accessed_address`, `next_scan_value`, `is_static`, `has_dynamic_index`, `warnings`, `note`. Unrecognized operands return `{success:false, error_code:"INVALID_PARAMS"}`.
+**Returns:** `success`, `access_type` (`register_indirect`|`indexed`|`rip_relative`|`absolute`), `base_register`, `index_register`, `scale`, `displacement`, `hex_displacement`, `struct_base`, `accessed_address`, `next_scan_value`, `is_static`, `has_dynamic_index`, `warnings`, `note`. Unrecognized operands return `{success:false, error_code:"INVALID_PARAMS"}`.
 
 **Example request**
 ```json
@@ -1799,14 +1799,14 @@ A timeout or cancellation can leave work running. Verify state before retrying. 
 
 `validate_pointer_chains(chains: list, target: str, include_misses: bool=False)`
 
-**Purpose** — Resolve many candidate chains and report which land on a known address. Re-run after a restart to find stable chains.
+**Purpose:** Resolve many candidate chains and report which land on a known address. Re-run after a restart to find stable chains.
 
 **Parameters**
 - `chains` is an array of up to 5,000 objects, each with a `base` address or symbol and an `offsets` array of integers.
 - `target` (str, required): known current address of the value.
 - `include_misses` (bool, default false): also list non-matching chains.
 
-**Returns** — `success`, `target`, `total`, `matched`, `unreadable`, `matches` (`[{base, offsets, final_address, final_value}]`), and `misses` when `include_misses` is true. Matching uses the resolved address. `final_value` is optional.
+**Returns:** `success`, `target`, `total`, `matched`, `unreadable`, `matches` (`[{base, offsets, final_address, final_value}]`), and `misses` when `include_misses` is true. Matching uses the resolved address. `final_value` is optional.
 
 **Example request**
 ```json
@@ -1828,12 +1828,12 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `inspect_address(address: str)`
 
-**Purpose** — Look up the symbol, protection, RTTI and typed value previews in one exchange.
+**Purpose:** Look up the symbol, protection, RTTI and typed value previews in one exchange.
 
 **Parameters**
 - `address` (str, required): Target address (hex string or symbol).
 
-**Returns** — `success`, `address`, `arch`, `symbol`, `readable`, `hex_bytes` and optional `protection`, `rtti_classname` and `values`. The `values` object can contain numeric previews, `pointer`, `pointer_symbol` and `string_preview`.
+**Returns:** `success`, `address`, `arch`, `symbol`, `readable`, `hex_bytes` and optional `protection`, `rtti_classname` and `values`. The `values` object can contain numeric previews, `pointer`, `pointer_symbol` and `string_preview`.
 
 ---
 
@@ -1841,7 +1841,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `diff_instances(addr_a: str, addr_b: str, size: int=256, stride: int=4, max_diffs: int=100)`
 
-**Purpose** — Compare two object instances in memory (e.g., player vs. enemy) and list differing aligned slots with typed interpretations (`int`/`float`/pointer).
+**Purpose:** Compare two object instances in memory (e.g., player vs. enemy) and list differing aligned slots with typed interpretations (`int`/`float`/pointer).
 
 **Parameters**
 - `addr_a` (str, required): First object base address (hex string or symbol).
@@ -1850,7 +1850,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 - `stride` (int, default=4): Comparison alignment in bytes (`1`, `2`, `4`, or `8`).
 - `max_diffs` (int, default=100): Maximum differing slots to return (`1..500`).
 
-**Returns** — `success`, `addr_a`, `addr_b`, `size`, `stride`, `total_slots`, `matching_slots`, `differing_slots`, `returned` and `diffs`. The returned list is capped by `max_diffs`.
+**Returns:** `success`, `addr_a`, `addr_b`, `size`, `stride`, `total_slots`, `matching_slots`, `differing_slots`, `returned` and `diffs`. The returned list is capped by `max_diffs`.
 
 ---
 
@@ -1858,7 +1858,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `create_pointer_record(description: str, base: str, offsets: list[int], var_type: str='dword', parent_id: int | None=None)`
 
-**Purpose** — Create a multi-level pointer memory record in the cheat table address list. Offsets use the same top-down order as `read_pointer_chain`.
+**Purpose:** Create a multi-level pointer memory record in the cheat table address list. Offsets use the same top-down order as `read_pointer_chain`.
 
 **Parameters**
 - `description` (str, required): Human-readable label for the pointer entry.
@@ -1867,7 +1867,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 - `var_type` (str, default=`"dword"`): `byte`, `word`, `dword`, `qword`, `float`, `double`, `string`, or `bytearray`.
 - `parent_id` (int, optional): ID of a group header or parent record to nest this entry under.
 
-**Returns** — JSON with `success`, `id`, `record`.
+**Returns:** JSON with `success`, `id`, `record`.
 
 ---
 
@@ -1875,14 +1875,14 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `create_script_record(description: str, script: str, parent_id: int | None=None)`
 
-**Purpose** — Create an Auto Assembler script entry (`vtAutoAssembler`) in the cheat table. Creation requires `allow_table_modify`. Embedded Lua and restricted injection directives also require their respective permissions.
+**Purpose:** Create an Auto Assembler script entry (`vtAutoAssembler`) in the cheat table. Creation requires `allow_table_modify`. Embedded Lua and restricted injection directives also require their respective permissions.
 
 **Parameters**
 - `description` (str, required): Human-readable label for the script entry.
 - `script` (str, required): Full Auto Assembler script (typically with `[ENABLE]` and `[DISABLE]` sections).
 - `parent_id` (int, optional): ID of a group header or parent record to nest this entry under.
 
-**Returns** — JSON with `success`, `id`, `record`.
+**Returns:** JSON with `success`, `id`, `record`.
 
 ---
 
@@ -1890,13 +1890,13 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `create_group_header(description: str, parent_id: int | None=None)`
 
-**Purpose** — Create a collapsible group header entry in the cheat table to organize records.
+**Purpose:** Create a collapsible group header entry in the cheat table to organize records.
 
 **Parameters**
 - `description` (str, required): Folder/section title shown in the cheat table.
 - `parent_id` (int, optional): ID of a parent group header for nested groups.
 
-**Returns** — JSON with `success`, `id`, `record`.
+**Returns:** JSON with `success`, `id`, `record`.
 
 ---
 
@@ -1904,13 +1904,13 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `set_memory_record_active(id: int, active: bool)`
 
-**Purpose** — Enable or disable a cheat table memory record (toggles Auto Assembler scripts or value freezes). Requires `allow_memory_write` (enabled by default in `analyze` and `full`). Lua checks embedded directives on both activation and deactivation. Compare `requested` with `active`.
+**Purpose:** Enable or disable a cheat table memory record (toggles Auto Assembler scripts or value freezes). Requires `allow_memory_write` (enabled by default in `analyze` and `full`). Lua checks embedded directives on both activation and deactivation. Compare `requested` with `active`.
 
 **Parameters**
 - `id` (int, required): Unique numeric ID of the memory record.
 - `active` (bool, required): `true` to enable/activate, `false` to disable/deactivate.
 
-**Returns** — JSON with `success`, `id`, `requested`, `active`, `record`.
+**Returns:** JSON with `success`, `id`, `requested`, `active`, `record`.
 
 ---
 
@@ -1918,7 +1918,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `search_knowledge(query: str, category: str | None=None, tool_name: str | None=None, limit: int=5)`
 
-**Purpose** — Search the built-in Cheat Engine and Windows memory-management knowledge base locally in Python (zero CE pipe IPC, works offline).
+**Purpose:** Search the built-in Cheat Engine and Windows memory-management knowledge base locally in Python (zero CE pipe IPC, works offline).
 
 **Parameters**
 - `query` (str, required): Keywords, concepts, API names, or workflows (e.g., `"pointer walk-back"`, `"PAGE_GUARD"`, `"aobscanmodule"`).
@@ -1926,7 +1926,7 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 - `tool_name` (str, optional): Filter by related MCP tool name (e.g., `"start_dbvm_watch"`, `"scan_all"`).
 - `limit` (int, default=5): Maximum matches to return (`1..25`).
 
-**Returns** — JSON with `success`, `query`, `count`, `matches` (each containing `id`, `uri`, `title`, `category`, `score`, `summary`, `related_tools`, `source` and optional `matched_section`), and `index_uri` (`"ce://knowledge/index"`).
+**Returns:** JSON with `success`, `query`, `count`, `matches` (each containing `id`, `uri`, `title`, `category`, `score`, `summary`, `related_tools`, `source` and optional `matched_section`), and `index_uri` (`"ce://knowledge/index"`).
 
 ---
 
@@ -1934,10 +1934,10 @@ See the [pointer analysis design](Pointer_Tools_Design.md).
 
 `get_knowledge_topic(topic_id: str, section_id: str | None=None)`
 
-**Purpose** — Retrieve a structured Cheat Engine or Windows memory-management knowledge topic (or a single section) locally in Python (zero CE pipe IPC, works offline).
+**Purpose:** Retrieve a structured Cheat Engine or Windows memory-management knowledge topic (or a single section) locally in Python (zero CE pipe IPC, works offline).
 
 **Parameters**
 - `topic_id` (str, required): Topic ID from `search_knowledge` or `ce://knowledge/index` (e.g., `"ce-memory-scanning"`, `"win-working-with-pages"`).
 - `section_id` (str, optional): Section ID within the topic to retrieve only that section.
 
-**Returns** — JSON with `success` and `topic` (or `section` + topic metadata when `section_id` is provided). Unknown IDs return `error_code: "NOT_FOUND"` with `available_topics` or `available_sections`.
+**Returns:** JSON with `success` and `topic` (or `section` + topic metadata when `section_id` is provided). Unknown IDs return `error_code: "NOT_FOUND"` with `available_topics` or `available_sections`.

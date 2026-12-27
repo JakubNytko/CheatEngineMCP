@@ -94,7 +94,7 @@ Host command execution (disabled by default under `readonly` and `analyze`).
 
 - `run_command` `[shell]`, `shell_execute` `[shell]`
 
-### `knowledge` (2 local Python tools — no CE pipe required)
+### `knowledge` (2 local Python tools; no CE pipe required)
 Offline-capable search and retrieval over the built-in Cheat Engine & Windows reference topics.
 
 - `search_knowledge` (`query`, `category?`, `tool_name?`, `limit?`)

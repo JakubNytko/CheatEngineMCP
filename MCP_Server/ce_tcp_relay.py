@@ -60,6 +60,8 @@ AUTH_TIMEOUT_SECONDS = 5.0
 LOCK_WAIT_TIMEOUT_SECONDS = 5.0
 AUTH_RATE_LIMIT_MAX_FAILURES = 5
 AUTH_RATE_LIMIT_WINDOW_SECONDS = 60.0
+AUTH_RATE_LIMIT_MAX_ENTRIES = 1024
+MAX_CONCURRENT_CONNECTIONS = 64
 
 AUTH_TOKEN = ""
 IDLE_TIMEOUT: Optional[float] = DEFAULT_IDLE_TIMEOUT
@@ -71,6 +73,24 @@ _SHARED_PIPE_HANDLE = None
 _SHARED_PIPE_EVENT = None
 _AUTH_RATE_LOCK = threading.Lock()
 _AUTH_FAILURES: dict[str, list[float]] = {}
+
+
+def _prune_auth_failures_locked(cutoff: float) -> None:
+    """Remove expired entries and enforce a hard cap (caller holds _AUTH_RATE_LOCK)."""
+    stale_keys = []
+    for ip, stamps in _AUTH_FAILURES.items():
+        fresh = [t for t in stamps if t > cutoff]
+        if fresh:
+            _AUTH_FAILURES[ip] = fresh
+        else:
+            stale_keys.append(ip)
+    for ip in stale_keys:
+        _AUTH_FAILURES.pop(ip, None)
+    if len(_AUTH_FAILURES) >= AUTH_RATE_LIMIT_MAX_ENTRIES:
+        overflow = (len(_AUTH_FAILURES) - AUTH_RATE_LIMIT_MAX_ENTRIES) + 1
+        oldest_keys = sorted(_AUTH_FAILURES.keys(), key=lambda k: _AUTH_FAILURES[k][-1])[:overflow]
+        for ip in oldest_keys:
+            _AUTH_FAILURES.pop(ip, None)
 
 
 def _is_rate_limited(client_ip: str) -> bool:
@@ -89,6 +109,8 @@ def _record_auth_failure(client_ip: str) -> None:
     now = time.monotonic()
     cutoff = now - AUTH_RATE_LIMIT_WINDOW_SECONDS
     with _AUTH_RATE_LOCK:
+        if len(_AUTH_FAILURES) >= AUTH_RATE_LIMIT_MAX_ENTRIES and client_ip not in _AUTH_FAILURES:
+            _prune_auth_failures_locked(cutoff)
         stamps = [t for t in _AUTH_FAILURES.get(client_ip, []) if t > cutoff]
         stamps.append(now)
         _AUTH_FAILURES[client_ip] = stamps
@@ -117,6 +139,8 @@ def _client_disconnected(sock: Optional[socket.socket]) -> bool:
             return False
         peek = socket.socket.recv(sock, 1, socket.MSG_PEEK)
         return peek == b""
+    except BlockingIOError:
+        return False
     except (OSError, ValueError):
         return True
 
@@ -349,7 +373,8 @@ class RelayHandler(socketserver.BaseRequestHandler):
         )
         try:
             handle, event = _ensure_shared_pipe()
-            write_pipe_exact(handle, req_header + req_body, event=event, deadline=deadline, client_sock=self.request)
+            write_pipe_exact(handle, req_header, event=event, deadline=deadline, client_sock=self.request)
+            write_pipe_exact(handle, req_body, event=event, deadline=deadline, client_sock=self.request)
             resp_header = read_pipe_exact(handle, 4, event=event, deadline=deadline, client_sock=self.request)
             resp_len = struct.unpack("<I", resp_header)[0]
             validate_frame_size(resp_len, "response")
@@ -410,6 +435,28 @@ class RelayHandler(socketserver.BaseRequestHandler):
 class RelayServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    max_connections = MAX_CONCURRENT_CONNECTIONS
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._conn_semaphore = threading.BoundedSemaphore(self.max_connections)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            print(f"[relay] Connection limit ({self.max_connections}) reached; dropping {client_address}", file=sys.stderr, flush=True)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
 
 def _is_loopback_host(host: str) -> bool:

@@ -1230,7 +1230,7 @@ def main():
     )
 
     if not _ping_ok:
-        print("\n[UNIT-24] Bridge ping failed — skipping all Unit-24 expanded tests.")
+        print("\n[UNIT-24] Bridge ping failed; skipping all Unit-24 expanded tests.")
     else:
         print("\n" + "=" * 70)
         print("UNIT-24: Write Operations")
@@ -1396,7 +1396,7 @@ def main():
             _ns_filter_skip = "baseline scan_all failed"
 
         all_tests["u24_next_scan_unchanged"] = TestCase(
-            "Unit-24 next_scan (unchanged) — count should remain <= baseline", "next_scan",
+            "Unit-24 next_scan (unchanged): count should remain <= baseline", "next_scan",
             params={"value": "1", "scan_type": "unchanged"},
             validators=[
                 has_field("success", bool),
@@ -1410,7 +1410,7 @@ def main():
         all_tests["u24_next_scan_unchanged"].run(client)
 
         all_tests["u24_next_scan_changed"] = TestCase(
-            "Unit-24 next_scan (changed) — count should differ from unchanged run", "next_scan",
+            "Unit-24 next_scan (changed): count should differ from unchanged run", "next_scan",
             params={"value": "1", "scan_type": "changed"},
             validators=[
                 has_field("success", bool),
@@ -1452,7 +1452,7 @@ def main():
         # (The rejection cases for 'between' live in the Error Cases section below.)
 
         # -------------------------------------------------------------------------
-        # Breakpoint lifecycle — execution breakpoint
+        # Breakpoint lifecycle: execution breakpoint
         # -------------------------------------------------------------------------
         print("\n" + "=" * 70)
         print("UNIT-24: Breakpoint Lifecycle (Execution)")
@@ -1480,9 +1480,9 @@ def main():
 
         _bp_set_ok = all_tests["u24_set_breakpoint"].result == TestResult.PASSED
 
-        # Brief wait is intentionally omitted (no sleep; hits may be 0 — that is fine).
+        # Brief wait is intentionally omitted (no sleep; hits may be 0, which is fine).
         all_tests["u24_get_bp_hits"] = TestCase(
-            "Unit-24 get_breakpoint_hits (may be 0 — OK)", "get_breakpoint_hits",
+            "Unit-24 get_breakpoint_hits (may be 0; OK)", "get_breakpoint_hits",
             params={"id": _bp_id, "clear": False},
             validators=[
                 has_field("success", bool),
@@ -1510,7 +1510,7 @@ def main():
 
         # Verify the breakpoint is gone.
         all_tests["u24_list_bp_after_remove"] = TestCase(
-            "Unit-24 list_breakpoints — entry-point BP must be absent", "list_breakpoints",
+            "Unit-24 list_breakpoints: entry-point BP must be absent", "list_breakpoints",
             validators=[
                 has_field("success", bool),
                 field_equals("success", True),
@@ -1550,7 +1550,7 @@ def main():
         _dbp_set_ok = all_tests["u24_set_data_breakpoint"].result == TestResult.PASSED
 
         all_tests["u24_get_data_bp_hits"] = TestCase(
-            "Unit-24 get_breakpoint_hits (data bp — may be 0)", "get_breakpoint_hits",
+            "Unit-24 get_breakpoint_hits (data bp; may be 0)", "get_breakpoint_hits",
             params={"id": _dbp_id, "clear": False},
             validators=[
                 has_field("success", bool),
@@ -1587,10 +1587,10 @@ def main():
         if _proc_ok:
             _page_scan_resp = client.send_command("scan_all", {"value": "1", "type": "dword"})
             _page_total = _page_scan_resp.get("result", {}).get("count", 0)
-        _page_skip = None if (_proc_ok and _page_total >= 10) else "Fewer than 10 scan results — pagination not meaningful"
+        _page_skip = None if (_proc_ok and _page_total >= 10) else "Fewer than 10 scan results; pagination not meaningful"
 
         all_tests["u24_page1"] = TestCase(
-            "Unit-24 Pagination — page 1 (offset=0, limit=5)", "get_scan_results",
+            "Unit-24 Pagination: page 1 (offset=0, limit=5)", "get_scan_results",
             params={"offset": 0, "limit": 5},
             validators=[
                 has_field("success", bool),
@@ -1605,7 +1605,7 @@ def main():
         all_tests["u24_page1"].run(client)
 
         all_tests["u24_page2"] = TestCase(
-            "Unit-24 Pagination — page 2 (offset=5, limit=5)", "get_scan_results",
+            "Unit-24 Pagination: page 2 (offset=5, limit=5)", "get_scan_results",
             params={"offset": 5, "limit": 5},
             validators=[
                 has_field("success", bool),
@@ -1640,10 +1640,10 @@ def main():
 
         # Synthetic test: validates already-collected page responses, no extra pipe call.
         print(f"\n{'='*60}")
-        print("Testing: Unit-24 Pagination — pages are disjoint + total consistent")
+        print("Testing: Unit-24 Pagination: pages are disjoint + total consistent")
         print(f"{'='*60}")
         _pages_tc = TestCase(
-            "Unit-24 Pagination — pages are disjoint + total consistent",
+            "Unit-24 Pagination: pages are disjoint + total consistent",
             "get_scan_results", {},
             skip_reason=_pages_distinct_skip,
         )
@@ -1767,7 +1767,7 @@ def main():
         print("UNIT-24: Smoke Tests for Units 7-23")
         print("=" * 70)
 
-        # Unit 7 — get_process_list
+        # Unit 7: get_process_list
         all_tests["u24_smoke_get_process_list"] = TestCase(
             "Smoke Unit-7: get_process_list", "get_process_list",
             validators=[
@@ -1780,7 +1780,7 @@ def main():
         )
         all_tests["u24_smoke_get_process_list"].run(client)
 
-        # Unit 8 — allocate_memory + free_memory
+        # Unit 8: allocate_memory + free_memory
         all_tests["u24_smoke_allocate_memory"] = TestCase(
             "Smoke Unit-8: allocate_memory (256 bytes)", "allocate_memory",
             params={"size": 256},
@@ -1809,10 +1809,10 @@ def main():
         )
         all_tests["u24_smoke_free_memory"].run(client)
 
-        # Unit 9 — execute_code_local (non-destructive: use a known RX page address)
+        # Unit 9: execute_code_local (non-destructive: use a known RX page address)
         # We point at the module entry point which is RX; CE will inject a jump but
         # the breakpoint handler will intercept before actual execution.
-        # Skip: execute_code_local injects a JMP to our code — too risky without a
+        # Skip: execute_code_local injects a JMP to our code (too risky without a
         # controlled stub. Use evaluate_lua as a safer proxy instead.
         all_tests["u24_smoke_execute_code_local"] = TestCase(
             "Smoke Unit-9: execute_code_local",
@@ -1820,13 +1820,13 @@ def main():
             params={"address": hex(entry_point)},
             validators=[has_field("success", bool)],
             skip_reason=(
-                "execute_code_local redirects execution — requires a no-op stub; "
+                "execute_code_local redirects execution; requires a no-op stub; "
                 "skipped to avoid destabilising the target process"
             ),
         )
         all_tests["u24_smoke_execute_code_local"].run(client)
 
-        # Unit 12 — enum_registered_symbols
+        # Unit 12: enum_registered_symbols
         all_tests["u24_smoke_enum_registered_symbols"] = TestCase(
             "Smoke Unit-12: enum_registered_symbols", "enum_registered_symbols",
             validators=[
@@ -1836,7 +1836,7 @@ def main():
         )
         all_tests["u24_smoke_enum_registered_symbols"].run(client)
 
-        # Unit 16 — find_window + get_window_caption (verifies 0x-prefixed handle roundtrip)
+        # Unit 16: find_window + get_window_caption (verifies 0x-prefixed handle roundtrip)
         all_tests["u24_smoke_find_window"] = TestCase(
             "Smoke Unit-16: find_window title='Cheat Engine'", "find_window",
             params={"title": "Cheat Engine"},
@@ -1865,7 +1865,7 @@ def main():
         )
         all_tests["u24_smoke_window_caption"].run(client)
 
-        # Unit 17 — get_mouse_pos
+        # Unit 17: get_mouse_pos
         all_tests["u24_smoke_get_mouse_pos"] = TestCase(
             "Smoke Unit-17: get_mouse_pos", "get_mouse_pos",
             validators=[
@@ -1877,7 +1877,7 @@ def main():
         )
         all_tests["u24_smoke_get_mouse_pos"].run(client)
 
-        # Unit 20a — get_temp_folder
+        # Unit 20a: get_temp_folder
         all_tests["u24_smoke_get_temp_folder"] = TestCase(
             "Smoke Unit-20a: get_temp_folder", "get_temp_folder",
             validators=[
@@ -1890,7 +1890,7 @@ def main():
         )
         all_tests["u24_smoke_get_temp_folder"].run(client)
 
-        # Unit 23 — beep
+        # Unit 23: beep
         all_tests["u24_smoke_beep"] = TestCase(
             "Smoke Unit-23: beep", "beep",
             validators=[
@@ -2030,12 +2030,12 @@ def main():
                     cleanup_errors.append(f"Failed to delete record {rec_id}: {e}")
 
         # Intrusive / side-effecting units intentionally not exercised in automated smoke runs:
-        #   Unit 9  (inject_dll / execute_code*) — executes arbitrary native/.NET code (gated by allow_injection)
-        #   Unit 10 (debug_break_thread / pause_process) — halts target threads
-        #   Unit 16 (show_message / input_query / show_selection_list) — modal dialogs block CE GUI thread
-        #   Unit 17 (set_mouse_pos / key_down / do_key_press) — sends real OS input events
-        #   Unit 20a (delete_file / write_clipboard) — mutates host filesystem / clipboard
-        #   Unit 20b (run_command / shell_execute) — host OS shell execution (gated by allow_shell)
+        #   Unit 9  (inject_dll / execute_code*): executes arbitrary native/.NET code (gated by allow_injection)
+        #   Unit 10 (debug_break_thread / pause_process): halts target threads
+        #   Unit 16 (show_message / input_query / show_selection_list): modal dialogs block CE GUI thread
+        #   Unit 17 (set_mouse_pos / key_down / do_key_press): sends real OS input events
+        #   Unit 20a (delete_file / write_clipboard): mutates host filesystem / clipboard
+        #   Unit 20b (run_command / shell_execute): host OS shell execution (gated by allow_shell)
 
     # >>> END UNIT-24 <<<
 

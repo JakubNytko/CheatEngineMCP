@@ -51,7 +51,7 @@
       "content": "In x64, a 5-byte relative JMP (E9 rel32) can only reach ±2 GB from the hook site. Passing the target address as the 3rd argument to alloc(newmem, 2048, hookSite) requests nearby memory without guaranteeing it. Allow for a 14-byte absolute jump (FF 25 00 00 00 00 <qword>). Overwritten bytes must cover complete instructions; pad any trailing leftover bytes with NOPs (90).",
       "key_points": [
         "RIP-relative instructions (e.g. 'mov rax, [rip+0x1234]') copied verbatim into a code cave will reference the wrong address unless re-encoded or resolved via absolute address.",
-        "Never leave partial instruction bytes after a JMP — verify exact instruction lengths with disassemble() or get_instruction_info()."
+        "Never leave partial instruction bytes after a JMP: verify exact instruction lengths with disassemble() or get_instruction_info()."
       ]
     },
     {

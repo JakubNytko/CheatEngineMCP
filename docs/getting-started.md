@@ -185,10 +185,10 @@ Exit code `0` means the requested connectivity checks passed. A live policy mism
 
 Double-click `bridge-panel.cmd` (uses `.venv\Scripts\python.exe` or falls back to `py -3`/`python`) to open a local Tkinter diagnostics UI showing transport, profile, tool groups, and Python-vs-Lua security policy sync with one-click buttons for:
 
-- **Check connection** — Runs `check-connection.py` (MCP handshake + CE `ping`).
-- **Check server only** — Runs `check-connection.py --offline`.
-- **Copy Lua reload command** — Copies `dofile([[...\MCP_Server\ce_mcp_bridge.lua]])` to the clipboard.
-- **Copy report** — Copies the JSON diagnostic report to the clipboard.
+- **Check connection:** Runs `check-connection.py` (MCP handshake + CE `ping`).
+- **Check server only:** Runs `check-connection.py --offline`.
+- **Copy Lua reload command:** Copies `dofile([[...\MCP_Server\ce_mcp_bridge.lua]])` to the clipboard.
+- **Copy report:** Copies the JSON diagnostic report to the clipboard.
 
 ---
 
