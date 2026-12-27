@@ -10,9 +10,9 @@ For tool signatures, result fields and selected JSON examples, see [the command 
 
 Every registered tool carries MCP `ToolAnnotations` automatically computed in `MCP_Server/mcp_cheatengine.py`:
 
-- **Read-only tools (`readOnlyHint=true`):** **94** tools (88 retryable reads and six queries without post-write retry).
+- **Read-only tools (`readOnlyHint=true`):** **92** tools (88 retryable reads and four queries without post-write retry).
 - **Idempotent tools (`idempotentHint=true`):** **88** tools (safe to retry once on a transport drop even after request write).
-- **Destructive tools (`destructiveHint=true`):** **60** tools (memory writes, allocations, injection, Lua/shell execution, deletions, GUI/input synthesis).
+- **Destructive tools (`destructiveHint=true`):** **64** tools (scan replacement, event clearing, memory writes, allocations, injection, Lua/shell execution, deletions, GUI/input synthesis).
 - **Open-world tools (`openWorldHint=true`):** **4** tools (`run_command`, `shell_execute`, `create_process`, `enable_windows_symbols`).
 
 ---
@@ -114,12 +114,14 @@ The server exposes three prompt templates. The first argument is required and th
 
 ---
 
-## Lua-Side Command Aliases (7 Entries)
+## Lua-Side Command Aliases (9 Entries)
 
-`MCP_Server/ce_mcp_bridge.lua` registers **196** entries in `commandHandlers`: the **189** Lua-backed MCP tools above plus **7** legacy/convenience aliases accepted on the JSON-RPC wire:
+`MCP_Server/ce_mcp_bridge.lua` registers **198** entries in `commandHandlers`: the **189** Lua-backed MCP tools above plus **7** compatibility aliases and **2** private methods that require a scan ID. An older Lua script rejects these methods, so reload the updated bridge before using modern scans.
 
 | Wire Alias | Dispatches To | Equivalent MCP Tool |
 |---|---|---|
+| `next_scan_by_id` | `cmd_next_scan` | `next_scan` |
+| `get_scan_results_by_id` | `cmd_get_scan_results` | `get_scan_results` |
 | `read_bytes` | `cmd_read_memory` | `read_memory` |
 | `pattern_scan` | `cmd_aob_scan` | `aob_scan` |
 | `set_write_breakpoint` | `cmd_set_data_breakpoint` | `set_data_breakpoint` |
@@ -166,7 +168,7 @@ All 10 topics are also registered as concrete `ce://knowledge/topic/<id>` static
 
 ### Standard Response Envelopes
 
-For bridge results, `content[0].text` and `structuredContent.result` carry the same JSON string. Read `isError` first. A bridge failure sets it to `true` and preserves fields such as `error_code` and any recovery details. The Lua dispatcher normalizes failures with a nonempty `error` and uppercase `error_code`. Read `hint` for recovery on detached targets or missing debugger prerequisites. Invalid tool arguments can yield an SDK error text block without a bridge envelope.
+For bridge results, `content[0].text` and `structuredContent.result` carry the same JSON string. Read `isError` first. A bridge failure sets it to `true` and preserves fields such as `error_code` and any recovery details. The Lua dispatcher normalizes failures with a nonempty `error` and uppercase `error_code`. Read `hint` for recovery on detached targets or missing debugger prerequisites. Invalid arguments for a known tool return `INVALID_PARAMS` in the same envelope. Omit `arguments` or pass an object. Explicit null and arrays produce a protocol error. Internal exceptions use sanitized messages.
 
 An unknown tool or malformed call produces a JSON-RPC error. Missing knowledge topics and categories return `-32602` on all supported revisions, following SDK 2.4 behavior. Legacy clients expecting `-32002` should accept both codes. An unexpected registry failure returns `-32603`. Tool-to-knowledge lookup falls back to a keyword search and can succeed with zero matches.
 
@@ -217,5 +219,6 @@ Use the array key for the specific tool, such as `modules`, `threads` or `result
 | `PARSE_ERROR` | JSON-RPC `-32700` | Lua bridge could not parse JSON request. |
 | `INVALID_REQUEST` | JSON-RPC `-32600` | Request object did not conform to JSON-RPC 2.0. |
 | `METHOD_NOT_FOUND` | JSON-RPC `-32601` | Unknown command name in `commandHandlers`. |
+| `RATE_LIMITED` | Tool error | Pause before retrying. See [rate limits](configuration.md#tool-rate-limits). |
 | `UNAUTHORIZED` | JSON-RPC `-32001` | Relay authentication failed or the client was rate limited. |
 | `BRIDGE_BUSY` | Python lock timeout or relay `-32000` | A command waited too long for the bridge lock or the relay waited five seconds for another pipe exchange to finish. |

@@ -51,7 +51,7 @@ The server and relay import constants and framing helpers from `bridge_protocol.
 
 #### MCP protocol and stdio
 
-The Python SDK manages UTF-8, LF-delimited stdio on Windows and Unix. Third-party imports are redirected to stderr and application logs use stderr. Keep stdout exclusively for protocol messages.
+The [input adapter](../MCP_Server/mcp_contract.py) checks UTF-8 JSON frames before SDK dispatch. The Python SDK owns LF-delimited stdout on Windows and Unix. See [MCP conformance and migration](mcp-compliance.md) for the version-specific contracts. Third-party imports are redirected to stderr and application logs use stderr. Keep stdout exclusively for protocol messages.
 
 Modern requests provide `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta`. Clients may call `server/discover` or begin with the desired method. Completed results include `resultType` and the bridge identity in `_meta`. The SDK handles malformed metadata (`-32602`) and unsupported versions (`-32022`). Its conservative cache hints are `ttlMs=0` and `cacheScope=private` on discovery, all four catalog lists and resource reads. A legacy client instead performs `initialize` and `notifications/initialized`. Legacy results omit those cache hints.
 
@@ -98,7 +98,7 @@ Runs on Windows alongside Cheat Engine when `mcp_cheatengine.py` cannot open `\\
 
 A single self-contained Lua script with an embedded pure-Lua JSON codec, executed inside Cheat Engine:
 
-- **Main-Thread Safety (`PipeWorker` + `thread.synchronize`):** A dedicated `PipeWorker` thread owns blocking `pipe.acceptConnection()` and `pipe.readBytes()` calls outside the GUI thread. Long handlers can still block the GUI. The worker decodes each request and encodes the response. It calls handlers on the main thread via `thread.synchronize`. Connection logging also runs synchronously on the main thread so the callback completes before the next pipe read.
+- **Main-Thread Safety (`PipeWorker` + `thread.synchronize`):** A dedicated `PipeWorker` thread owns blocking `pipe.acceptConnection()` and `pipe.readBytes()` calls outside the GUI thread. Only this worker destroys its pipe. Shutdown wakes an idle accept by connecting and closing without a command. An active client must disconnect before replacement can proceed. Long handlers can still block the GUI. The worker decodes each request and encodes the response. It calls handlers on the main thread via `thread.synchronize`. Connection logging also runs synchronously on the main thread so the callback completes before the next pipe read.
 - **Safe Reloading & Zombie Cleanup:** Executing `ce_mcp_bridge.lua` invokes `_G.__CE_MCP_BRIDGE_STOP` / `StopMCPBridge` at the very top of the file *before* allocating a new `serverState`. Cleanup tears down active worker threads, pipe handles, hardware breakpoints (`hw_bp_slots`), DBVM watches (`active_watches`), scan objects (`scan_memscan`, `scan_foundlist`), and kernel MDL handles (`mapped_memory_mdl`).
 - **Global Handler Functions:** All `cmd_*` handlers are declared as global functions (not top-level `local`s) and registered in `commandHandlers` to stay below Cheat Engine's Lua 200-local-variable chunk compilation limit.
 - **Universal 32/64-bit Support:** Helper functions (`getArchInfo()`, `captureRegisters()`, `captureStack()`, `readPointer()`) branch dynamically on `targetIs64Bit()` so commands work identically on x86 and x64 targets.

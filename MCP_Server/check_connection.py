@@ -60,6 +60,83 @@ def _load_root_module():
     return sys.modules[__name__]
 
 
+class _DiagnosticGuard:
+    """Inspect wire results before SDK defaults. Keep discovery evidence per client."""
+
+    def __init__(self):
+        self.modern = False
+
+    async def check_response(self, message, call_next):
+        from mcp import MCPError
+        from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+
+        method = message.method
+        if method == "initialize" and self.modern:
+            raise ValueError("Modern MCP negotiation failed. Legacy fallback is unsafe.")
+        try:
+            result = await call_next(message)
+        except MCPError as exc:
+            if method == "server/discover" and exc.code in (-32020, -32021, -32022):
+                # SDK auto mode can otherwise downgrade after a mixed version
+                # list or a failed second discovery attempt.
+                self.modern = True
+                if exc.code != -32022:
+                    raise ValueError(f"Modern MCP discovery rejected the request ({exc.code})") from None
+                data = exc.error.data
+                versions = data.get("supported") if isinstance(data, dict) else None
+                if not isinstance(versions, list) or not any(v in versions for v in MODERN_PROTOCOL_VERSIONS):
+                    raise ValueError("No compatible modern MCP version in discovery response") from None
+            raise  # Let the SDK retry a mutual version or probe a genuine legacy peer.
+
+        if method == "server/discover":
+            self.modern = True
+            versions = result.get("supportedVersions")
+            if not isinstance(versions, list) or not any(v in versions for v in MODERN_PROTOCOL_VERSIONS):
+                raise ValueError("No compatible modern MCP version in discovery response")
+        if method in {"server/discover", "tools/list", "resources/list", "tools/call"}:
+            tag = result.get("resultType")
+            if method == "tools/call" and tag == "input_required" and self.modern:
+                if not result.get("inputRequests") and not isinstance(result.get("requestState"), str):
+                    raise ValueError("Incomplete input_required response")
+            elif tag != "complete" and (self.modern or "resultType" in result):
+                raise ValueError(f"{method} returned an unsupported or missing resultType")
+        return result
+
+
+def _check_schemas(tools):
+    from jsonschema import Draft202012Validator, SchemaError
+    from jsonschema.validators import validator_for
+
+    for tool in tools:
+        for field, schema in (("inputSchema", tool.input_schema), ("outputSchema", tool.output_schema)):
+            if schema is None:
+                continue
+            validator = Draft202012Validator
+            if "$schema" in schema:
+                dialect = schema["$schema"]
+                validator = validator_for(schema, default=None) if isinstance(dialect, str) else None
+                if validator is None:
+                    raise ValueError(f"Unsupported JSON Schema dialect in {tool.name} {field}")
+            try:
+                validator.check_schema(schema)
+            except SchemaError:
+                raise ValueError(f"Invalid {field} for {tool.name}") from None
+
+
+async def _collect_pages(fetch, field):
+    items, seen, cursor = [], set(), None
+    for _ in range(128):
+        page = await fetch(cursor=cursor)
+        items.extend(getattr(page, field))
+        cursor = page.next_cursor
+        if cursor is None:
+            return items
+        if cursor in seen:
+            raise ValueError(f"Repeated {field} cursor")
+        seen.add(cursor)
+    raise ValueError(f"Too many {field} pages")
+
+
 async def diagnose(
     offline=False,
     transport=None,
@@ -95,11 +172,12 @@ async def diagnose(
         env=env,
     )
     async with asyncio.timeout(25):
-        async with Client(params, mode="auto") as session:
+        async with Client(params, mode="auto", middleware=[_DiagnosticGuard().check_response]) as session:
             info = session.server_info
-            listing = await session.list_tools()
-            resources = await session.list_resources()
-            names = {tool.name for tool in listing.tools}
+            tools = await _collect_pages(session.list_tools, "tools")
+            _check_schemas(tools)
+            resources = await _collect_pages(session.list_resources, "resources")
+            names = {tool.name for tool in tools}
             missing = sorted(required - names)
             report = {
                 "success": not missing,
@@ -112,7 +190,7 @@ async def diagnose(
                 "profile": py_policy["profile"],
                 "tool_groups": active_groups or "all",
                 "tools": len(names),
-                "resources": len(resources.resources),
+                "resources": len(resources),
                 "missing_tools": missing,
                 "bridge": "not_checked",
                 "python_security_policy": py_policy,

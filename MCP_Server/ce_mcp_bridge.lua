@@ -974,6 +974,12 @@ function ops.normalize(r)
         if type(r.error_code) ~= "string" or not r.error_code:match("^[A-Z][A-Z_0-9]*$") then
             r.error_code = "INTERNAL_ERROR"
         end
+        if r.error_code == "INTERNAL_ERROR" then
+            return ops.failure("INTERNAL_ERROR", "Internal bridge error")
+        end
+        if r.error:find("%c") or r.error:find("%.lua:%d+:") or r.error:find('%[string .-%]:%d+:') then
+            r.error,r.errors="Bridge operation failed",nil
+        end
         if r.error_code == "NO_PROCESS" then
             r.hint = "Select the authorized PID from get_process_list(), then call open_process(process_id_or_name=str(pid))"
         elseif r.error_code == "DBK_NOT_LOADED" or r.error_code == "DBVM_NOT_LOADED" then
@@ -998,24 +1004,28 @@ end
 
 function ops.id()
     _G.__CE_MCP_JOB_SEQUENCE = (_G.__CE_MCP_JOB_SEQUENCE or 0) + 1
-    return string.format("%d-%d-%d", os.time(), getTickCount(), _G.__CE_MCP_JOB_SEQUENCE)
+    return string.format("%d-%d-%d", os.time(), getTickCount and getTickCount() or 0, _G.__CE_MCP_JOB_SEQUENCE)
 end
 
 function ops.discardDefault()
     local old={fl=serverState.scan_foundlist,ms=serverState.scan_memscan}
     serverState.scan_foundlist,serverState.scan_memscan=nil,nil
     serverState.scan_is_unknown_first = false
-    serverState.scanCount, serverState.scanOwner = nil, nil
+    serverState.scanCount, serverState.scanOwner, serverState.scanId = nil, nil, nil
+    serverState.scanExpiry = nil
     serverState.scanRange, serverState.scanBase = nil, nil
     return ops.disposeScan(old)
 end
 
 function ops.refreshTarget()
-    if serverState.scanOwner and not ops.matches(serverState.scanOwner) then ops.discardDefault() end
+    if serverState.scanOwner and (not ops.matches(serverState.scanOwner) or
+        (serverState.scanExpiry and os.time()>=serverState.scanExpiry)) then ops.discardDefault() end
     if serverState.probeOwner and not ops.matches(serverState.probeOwner) then
         serverState.scanProbe,serverState.probeOwner=nil,nil
     end
-    if serverState.latest and not ops.matches(serverState.latest.owner) then serverState.latest = nil end
+    local latest=serverState.latest
+    if latest and (not ops.matches(latest.owner) or
+        (latest.expires and os.time()>=latest.expires)) then serverState.latest=nil end
 end
 
 function ops.budget(p, duration)
@@ -1050,7 +1060,7 @@ function ops.finish(job, result)
     if job.cleanup then
         local ok, err = pcall(job.cleanup, job)
         if not ok or err then
-            result = ops.failure("CE_API_ERROR", "Resource cleanup failed: " .. tostring(err))
+            result = ops.failure("CE_API_ERROR", "Resource cleanup failed")
         end
     end
     if job.async then
@@ -1073,7 +1083,7 @@ function ops.tick()
         else
             local ok, r = pcall(j.step, j, ops.elapsed(j.started))
             if not ok then
-                r = ops.failure(j.ms and "SCAN_ERROR" or "CE_API_ERROR", tostring(r))
+                r = ops.failure(j.ms and "SCAN_ERROR" or "CE_API_ERROR", "Deferred operation failed")
             end
             if r and not ops.matches(j.owner) then r=ops.failure("NO_PROCESS","Target changed before reply") end
             if r then ops.finish(j, r) end
@@ -1822,12 +1832,13 @@ function ops.scanStep(j)
         return result
     end
     if not ops.discardDefault() then return ops.failure("CE_API_ERROR","Cannot release prior scan") end
-    serverState.scanOwner,serverState.scanCount=j.owner,count
+    serverState.scanOwner,serverState.scanCount,serverState.scanId=j.owner,count,j.token
+    serverState.scanExpiry=j.expires
     serverState.scanRange,serverState.scanBase=j.scope,base
     serverState.scan_is_unknown_first=j.unknown
     serverState.scan_memscan,serverState.scan_foundlist=j.ms,j.fl
     j.ms,j.fl=nil,nil
-    return {success=true,count=count}
+    return {success=true,count=count,scan_id=j.token}
 end
 
 function ops.launch(p, spec)
@@ -1848,10 +1859,13 @@ function ops.launch(p, spec)
     if legacy then
         if spec.async or spec.complete then return ops.failure("CE_API_UNAVAILABLE","No nonblocking scan completion") end
         log("Legacy blocking scan: CE GUI will wait for completion")
-        j={legacy=true,owner=ops.target()}
+        j={legacy=true,owner=ops.target(),token=ops.id()}
     else
         j,err=ops.job(p,nil,spec.async)
         if not j then return err end
+    end
+    if not spec.complete and ops.text(p._scan_token) then
+        j.token,j.expires=p._scan_token,os.time()+3600
     end
     j.scope=spec.refine and serverState.scanRange or spec.scope
     j.timed,j.terminate=probe.timed,probe.terminate
@@ -1888,7 +1902,7 @@ function ops.launch(p, spec)
         return ops.pending(j)
     end)
     if not ok or legacy then
-        ops.finish(j,ok and result or ops.failure("SCAN_ERROR",tostring(result)))
+        ops.finish(j,ok and result or ops.failure("SCAN_ERROR","Scan execution failed"))
         return j.result
     end
     return result
@@ -1898,6 +1912,9 @@ function ops.scan(p, async, refine)
     local ok,err=requireProcess()
     if not ok then return err end
     if serverState.scanJob then return ops.failure("BRIDGE_BUSY","Scan in progress") end
+    if refine and p.scan_id~=nil and p.scan_id~=serverState.scanId then
+        return ops.failure("NOT_FOUND","Unknown or expired scan_id")
+    end
     if refine and not serverState.scan_memscan then return ops.failure("NOT_FOUND","Run scan_all first") end
     if (p.scan_option~=nil and not ops.text(p.scan_option)) or
        (refine and p.scan_type~=nil and not ops.text(p.scan_type)) or
@@ -1951,6 +1968,9 @@ function cmd_get_scan_results(params)
     local ok, err = requireProcess()
     if not ok then return err end
     if serverState.scanJob then return ops.failure("BRIDGE_BUSY", "Scan in progress") end
+    if params.scan_id~=nil and params.scan_id~=serverState.scanId then
+        return ops.failure("NOT_FOUND","Unknown or expired scan_id")
+    end
     -- limit: preferred param; max: backward-compat alias
     local limit = ops.default(params.limit,ops.default(params.max,100))
     local offset = ops.default(params.offset,0)
@@ -1972,6 +1992,7 @@ function cmd_get_scan_results(params)
     if serverState.scan_is_unknown_first then
         return {
             success = true,
+            scan_id = serverState.scanId,
             total = total,
             offset = offset,
             limit = limit,
@@ -2005,7 +2026,7 @@ function cmd_get_scan_results(params)
         })
     end
 
-    return { success = true, total = total, offset = offset, limit = limit, returned = #results, results = results }
+    return { success = true, scan_id = serverState.scanId, total = total, offset = offset, limit = limit, returned = #results, results = results }
 end
 
 -- ============================================================================
@@ -7576,10 +7597,12 @@ local commandHandlers = {
     pattern_scan = cmd_aob_scan,  -- Alias
     scan_all = cmd_scan_all,
     next_scan = cmd_next_scan,
+    next_scan_by_id = cmd_next_scan,
     write_integer = cmd_write_integer,
     write_memory = cmd_write_memory,
     write_string = cmd_write_string,
     get_scan_results = cmd_get_scan_results,
+    get_scan_results_by_id = cmd_get_scan_results,
     search_string = cmd_search_string,
     
     -- Disassembly & Analysis
@@ -7796,12 +7819,43 @@ local commandHandlers = {
 -- ============================================================================
 
 local deferred = {
-    scan_all=true, next_scan=true, scan_pointers_to=true, prepare_hook=true,
+    scan_all=true, next_scan=true, next_scan_by_id=true, scan_pointers_to=true, prepare_hook=true,
     trace_access_once=true, sample_addresses=true
 }
 
-function ops.dispatch(method, handler, params, canWait)
+-- One budget across pipe clients and reconnects. Both dispatch paths run
+-- this on the CE main thread, before invoking any command handler.
+function ops.toolLimit(key, fallback)
+    local value = os and os.getenv and os.getenv(key)
+    if not value or value=="" then return fallback end
+    local n=tonumber(value)
+    assert(ops.int(n,1,10000),key.." must be an integer in 1..10000")
+    return n
+end
+
+ops.toolBudget = {
+    rate=ops.toolLimit("CE_MCP_TOOL_RATE",16),
+    burst=ops.toolLimit("CE_MCP_TOOL_BURST",32)
+}
+
+function ops.admit(b)
+    local now=getTickCount and getTickCount() or os.time()*1000
+    local elapsed=b.last and ((now-b.last) & 0xFFFFFFFF) or 0
+    b.tokens=math.min(b.burst,(b.tokens or b.burst)+elapsed*b.rate/1000)
+    b.last=now
+    if b.tokens<1 then return false end
+    b.tokens=b.tokens-1
+    return true
+end
+
+function ops.dispatch(method, handler, params, canWait, budget)
+    if budget and not ops.admit(budget) then
+        return ops.failure("RATE_LIMITED","Bridge rate limit reached. Retry later.")
+    end
     if type(params) ~= "table" then return ops.invalid("Expected parameter object") end
+    if (method=="next_scan_by_id" or method=="get_scan_results_by_id") and not ops.text(params.scan_id) then
+        return ops.invalid("Expected scan_id")
+    end
     if not canWait and deferred[method] then
         return ops.failure("CE_API_UNAVAILABLE", "Deferred operation needs the pipe worker")
     end
@@ -7826,14 +7880,14 @@ local function executeCommand(jsonRequest)
         return json.encode({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. tostring(method) }, id = id })
     end
     
-    local ok2, result = pcall(ops.dispatch, method, handler, params, false)
+    local ok2, result = pcall(ops.dispatch, method, handler, params, false, ops.toolBudget)
     if not ok2 then
-        return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Internal error: " .. tostring(result) }, id = id })
+        return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Internal bridge error" }, id = id })
     end
     
     local okEnc, encoded = pcall(json.encode, { jsonrpc = "2.0", result = result, id = id })
     if not okEnc then
-        return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Response encoding error: " .. tostring(encoded) }, id = id })
+        return json.encode({ jsonrpc = "2.0", error = { code = -32603, message = "Internal bridge error" }, id = id })
     end
     return encoded
 end
@@ -7873,22 +7927,16 @@ local function PipeWorker(thread, myGen)
             return
         end
 
-        -- Store reference so we can destroy it from main thread (stopServer) to break blocking calls
+        -- The worker owns the native pipe until all blocking I/O has returned.
+        -- Publish the accept phase separately so shutdown can wake an idle listener.
         serverState.workerPipe = pipe
-        if isStale() then
-            if serverState.workerPipe == pipe then
-                serverState.workerPipe = nil
-            end
-            pcall(function() pipe.destroy() end)
-            return
+        serverState.acceptingPipe = pipe
+        if not isStale() then
+            pcall(function() pipe.acceptConnection() end)
         end
+        if serverState.acceptingPipe == pipe then serverState.acceptingPipe = nil end
 
-        -- Wait for client (Blocking, but in thread so GUI is fine)
-        pcall(function()
-            pipe.acceptConnection()
-        end)
-
-        if pipe.Connected and not isStale() then
+        if not isStale() and pipe.Connected then
             workerLog("Client Connected")
             serverState.connected = true
 
@@ -7928,10 +7976,10 @@ local function PipeWorker(thread, myGen)
                     else
                         -- CRITICAL: Execute ONLY the CE API handler on the main GUI thread
                         local okHandler, result = false, nil
-                        local okSync, syncErr = pcall(function()
+                        local okSync = pcall(function()
                             thread.synchronize(function()
                                 if isStale() then return end
-                                okHandler, result = pcall(ops.dispatch, method, handler, params, true)
+                                okHandler, result = pcall(ops.dispatch, method, handler, params, true, ops.toolBudget)
                             end)
                             if okHandler and result.pending then
                                 local job = result.pending
@@ -7955,13 +8003,13 @@ local function PipeWorker(thread, myGen)
                         if not okSync then
                             response = json.encode({
                                 jsonrpc = "2.0",
-                                error = { code = -32603, message = "Main-thread sync error: " .. tostring(syncErr) },
+                                error = { code = -32603, message = "Internal bridge error" },
                                 id = id
                             })
                         elseif not okHandler then
                             response = json.encode({
                                 jsonrpc = "2.0",
-                                error = { code = -32603, message = "Internal error: " .. tostring(result) },
+                                error = { code = -32603, message = "Internal bridge error" },
                                 id = id
                             })
                         else
@@ -7969,7 +8017,7 @@ local function PipeWorker(thread, myGen)
                             if not okEnc then
                                 response = json.encode({
                                     jsonrpc = "2.0",
-                                    error = { code = -32603, message = "Response encoding error: " .. tostring(encoded) },
+                                    error = { code = -32603, message = "Internal bridge error" },
                                     id = id
                                 })
                             else
@@ -8012,15 +8060,17 @@ local function PipeWorker(thread, myGen)
 
             if not isStale() then
                 serverState.connected = false
+                workerLog("Client Disconnected")
             end
-            workerLog("Client Disconnected")
         end
 
-        -- Clean up pipe only if StopMCPBridge has not already claimed and destroyed it
-        if not isStale() and serverState.workerPipe == pipe then
-            serverState.workerPipe = nil
-            pcall(function() pipe.destroy() end)
+        -- A new listener may start only after the old native handle is gone.
+        local released = pcall(function() pipe.destroy() end)
+        if not released then
+            workerLog("Pipe cleanup failed. Restart CE before reloading the bridge.")
+            return
         end
+        if serverState.workerPipe == pipe then serverState.workerPipe = nil end
 
         -- Brief sleep before recreating pipe to accept new connection
         if not isStale() then sleep(50) end
@@ -8034,7 +8084,7 @@ end
 -- ============================================================================
 
 function StopMCPBridge()
-    -- Increment generation first so any superseded PipeWorker exits without touching serverState
+    -- Retire the worker before waking it so it can only release its own pipe.
     serverState.generation = (serverState.generation or 0) + 1
 
     if serverState.workerThread then
@@ -8044,21 +8094,27 @@ function StopMCPBridge()
         serverState.running = false
         pcall(function() t.terminate() end)
 
-        -- Claim and destroy the pipe to unblock acceptConnection / readBytes
-        local p = serverState.workerPipe
-        serverState.workerPipe = nil
-        if p then
-            pcall(function() p.destroy() end)
-        end
-        -- Give the worker thread a brief window to finish unwinding before starting a replacement
-        if type(sleep) == "function" then
-            pcall(sleep, 50)
-        end
+        serverState.connected = false
+    end
+
+    -- On CE 7.7 destroying a pipe from this thread can hang forever while
+    -- acceptConnection owns its lock. Connect without sending a command.
+    if serverState.acceptingPipe and type(connectToPipe)=="function" then
+        local ok, wake = pcall(connectToPipe, PIPE_NAME, 100)
+        if ok and wake then pcall(function() wake.destroy() end) end
+    end
+    for _=1,25 do
+        if not serverState.workerPipe or type(sleep)~="function" then break end
+        sleep(10)
     end
 
     -- CRITICAL: Cleanup all zombie resources (breakpoints, DBVM watches, scans, MDLs, structures, threads)
     cleanupZombieState()
 
+    if serverState.workerPipe then
+        log("Pipe shutdown pending. Close connected clients and retry after the worker exits.")
+        return false
+    end
     if next(serverState.failedScans) then
         log("Cannot verify native scan cleanup. Restart CE.")
         return false

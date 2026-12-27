@@ -8,6 +8,7 @@
 | Connect a TCP client to the Windows host | [Relay setup](workflows.md#5-using-the-tcp-relay-wsl-containers-remote-hosts) |
 | Choose a profile, filter tools or look up relay options | [Configuration](configuration.md) |
 | Work with scans, pointers, structures and tables | [Workflows](workflows.md) |
+| Migrate clients and review the 14 audit findings | [MCP conformance and migration](mcp-compliance.md) |
 | Diagnose startup, policy and transport failures | [Troubleshooting and security](troubleshooting-and-security.md) |
 
 ## Look up a tool

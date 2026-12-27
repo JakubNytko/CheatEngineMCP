@@ -64,13 +64,15 @@ def format_rpc_error(err: Any) -> dict[str, Any]:
     if isinstance(err, dict):
         msg = err.get("message")
         rpc_code = err.get("code")
+        if type(rpc_code) is not int:
+            rpc_code = None
         error_code = RPC_ERROR_CODE_MAP.get(rpc_code, "INTERNAL_ERROR")
         payload: dict[str, Any] = {
             "success": False,
-            "error": str(msg) if msg is not None else str(err),
+            "error": msg if error_code != "INTERNAL_ERROR" and isinstance(msg, str) else "Internal bridge error",
             "error_code": error_code,
         }
         if rpc_code is not None:
             payload["rpc_code"] = rpc_code
         return payload
-    return {"success": False, "error": str(err), "error_code": "INTERNAL_ERROR"}
+    return {"success": False, "error": "Internal bridge error", "error_code": "INTERNAL_ERROR"}

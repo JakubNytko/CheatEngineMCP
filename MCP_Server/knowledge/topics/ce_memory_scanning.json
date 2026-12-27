@@ -46,7 +46,7 @@
       "content": "Cheat Engine supports scanning for byte (1B), word (2B), dword (4B), qword (8B), float (IEEE-754 32-bit), double (IEEE-754 64-bit), string (ASCII/UTF-16), and Array of Bytes (AOB with '??' wildcards). First scans support exact, unknown, between, bigger, and smaller. Subsequent next_scan calls narrow candidates using exact, between, bigger, smaller, increased, decreased, increased_by, decreased_by, changed, and unchanged.",
       "key_points": [
         "For 'between' scans, pass value2 or pass both bounds in value as 'min,max' (e.g. '99.5,100.5').",
-        "Unknown initial value scans (scan_option='unknown') snapshot memory per region; get_scan_results() cannot enumerate individual addresses until at least one next_scan() narrows them down.",
+        "Unknown initial value scans (scan_option='unknown') snapshot memory per region. Pass the returned scan_id to next_scan before enumerating individual addresses with get_scan_results. Each refinement returns a new scan_id.",
         "Use 'unchanged' scans between game ticks to rapidly eliminate constantly changing timers and frame counters.",
         "Use start_scan and poll_scan for long scans. Limit scope by module or inclusive bounds. Use alignment=\"1\" for packed values. Compare typed candidates with batch_read and sample_addresses."
       ]
@@ -76,9 +76,9 @@
       "name": "Finding an Unknown Floating-Point Value (e.g. Health Bar)",
       "steps": [
         "Call scan_all(type='float', scan_option='unknown', protection='+W-C').",
-        "Trigger a decrease in-game and call next_scan(scan_type='decreased').",
-        "Wait a few seconds without changing the value and call next_scan(scan_type='unchanged') to eliminate noisy counters.",
-        "Repeat decreased/increased/unchanged until count <= 50, then inspect candidates with get_scan_results(offset=0, limit=50)."
+        "Trigger a decrease in-game and call next_scan(scan_id=current_id, scan_type='decreased'). Save the new scan_id as current_id after every refinement.",
+        "Wait a few seconds without changing the value and call next_scan(scan_id=current_id, scan_type='unchanged') to eliminate noisy counters.",
+        "Repeat decreased/increased/unchanged until count <= 50, then inspect candidates with get_scan_results(scan_id=current_id, offset=0, limit=50)."
       ]
     }
   ],

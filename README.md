@@ -14,6 +14,8 @@
 
 ## Overview
 
+For MCP 2026-07-28, reload the matching Lua bridge and pass the returned `scan_id` to each refinement and results request. See the [migration guide and compliance reassessment](docs/mcp-compliance.md) for rate limits, preset changes and legacy compatibility.
+
 Cheat Engine MCP Bridge connects any Model Context Protocol (MCP) client (Claude Desktop, Cursor, Codex, VS Code, etc.) to Cheat Engine via a fast, three-tier bridge:
 
 - **191 MCP Tools** (`189` Cheat Engine Lua-backed tools + `2` offline Python knowledge tools) with MCP `ToolAnnotations`, **3 `@mcp.prompt()` workflow templates**, and optional `CE_MCP_TOOL_GROUPS` filtering (including the compact `triage` preset).

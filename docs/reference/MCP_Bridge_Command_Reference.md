@@ -2,7 +2,7 @@
 
 The [server](../../MCP_Server/mcp_cheatengine.py) publishes 191 MCP tools with full discovery. The [source map](AI_Guide_MCP_Server_Implementation.md) connects these contracts to their implementations and the [CE 7.7 Lua reference](CE_LUA_Documentation.md). The two knowledge tools in [section 33](#33-composite-analysis-cheat-table-authoring--local-knowledge-tools) run locally. All other tools use the [Lua bridge](../../MCP_Server/ce_mcp_bridge.lua). See the [catalog](../tools-and-resources.md) for tool groups, gates, aliases and prompts.
 
-Signatures use Python notation. Arguments without defaults are required. Pass named arguments through MCP and use JSON types on the wire. Examples use synthetic data. Each `method` and `params` pair abbreviates a bridge request. For MCP `tools/call`, use the public tool name as `name` and its argument object as `arguments`. Example results show selected fields. Each successful result includes `success`. Other fields depend on the input and what CE can read. Check [error handling](#31-error-codes--handling) before using a result.
+Signatures use Python notation. Arguments without defaults are required. MCP 2026-07-28 also requires a nonempty `scan_id` for `next_scan` and `get_scan_results`. Their empty Python defaults support legacy calls. Pass named arguments through MCP and use JSON types on the wire. Examples use synthetic data. Each `method` and `params` pair abbreviates a bridge request. For MCP `tools/call`, use the public tool name as `name` and its argument object as `arguments`. Example results show selected fields. Each successful result includes `success`. Other fields depend on the input and what CE can read. Check [error handling](#31-error-codes--handling) before using a result.
 
 ## Table of Contents
 
@@ -319,7 +319,7 @@ Result fields include `address`, `length`, `wide`.
 
 Begin a value scan. Use one module or inclusive address bounds. Default alignment is `"1"` for byte and string, `"2"` for word, `"4"` for dword and float, and `"8"` for qword and double. Only `"1"` is valid for strings. Supply `alignment="1"` for packed data. Refine unknown scans with `next_scan`. Legacy builds may block the GUI.
 
-Result fields include `count`.
+Result fields include `count` and `scan_id`. Keep this opaque ID with the result. Modern IDs expire one hour after issuance. A new successful scan, a refinement, a target change or a bridge restart invalidates the previous ID sooner. Using an expired ID returns `NOT_FOUND`.
 
 A successful first scan replaces the default results. A failed first scan preserves the previous completed scan on the same target. If CE cannot enforce a requested scope, the bridge can return `CE_API_UNAVAILABLE`. The first scan accepts `exact`, `unknown`, `between`, `bigger` and `smaller`. Omit the value for `unknown`. For `between`, supply `value` and `value2` or use `min,max` or `min..max` in `value`.
 
@@ -332,32 +332,32 @@ A successful first scan replaces the default results. A failed first scan preser
 ```
 
 ```json
-{"success": true, "count": 1234}
+{"success": true, "count": 1234, "scan_id": "example-A"}
 ```
 
 ### `get_scan_results`
 
-`get_scan_results(offset: int=0, limit: int=100, max: int | None=None)`
+`get_scan_results(offset: int=0, limit: int=100, max: int | None=None, scan_id: str='')`
 
-Page the current completed default scan after `scan_all`, `start_scan` or `next_scan`. An occupied scan slot returns `BRIDGE_BUSY`.
+Pass the scan ID to page the completed default scan after `scan_all`, `start_scan` or `next_scan`. An occupied scan slot returns `BRIDGE_BUSY`.
 
 Result fields include `total`, `offset`, `limit`, `returned`, `results`, `enumerable`, `unknown_initial_value`, `note`.
 
 Use `limit` from 1 to 10,000 and a zero-based `offset`. Lua consults the legacy `max` only when `limit` is absent. The MCP wrapper always supplies `limit`. An unknown initial scan can have a nonzero total with `enumerable=false` and no rows.
 
 ```json
-{"method": "get_scan_results", "params": {"offset": 0, "limit": 50}}
+{"method": "get_scan_results", "params": {"scan_id": "example-A", "offset": 0, "limit": 50}}
 ```
 
 ```json
-{"success": true, "total": 1, "offset": 0, "limit": 50, "returned": 1, "results": [{"address": "0x12345678", "value": "100"}]}
+{"success": true, "scan_id": "example-A", "total": 1, "offset": 0, "limit": 50, "returned": 1, "results": [{"address": "0x12345678", "value": "100"}]}
 ```
 
 ### `start_scan`
 
 `start_scan(value: str | None=None, type: str='dword', protection: str='+W-C', scan_option: str='exact', value2: str | None=None, alignment: str | None=None, start_address: str | None=None, stop_address: str | None=None, module: str | None=None)`
 
-Use `scan_all` arguments to start one asynchronous first scan. Returns `scan_id` and `status`. Poll before refinement. The default scan, `scan_pointers_to` and `prepare_hook` share one slot. Contention returns `BRIDGE_BUSY`. The asynchronous deadline is 120 seconds. Recover a lost start reply from `ping` while the ID is retained.
+Use `scan_all` arguments to start one asynchronous first scan. Returns `scan_id` and `status`. Poll before refinement. The default scan, `scan_pointers_to` and `prepare_hook` share one slot. Contention returns `BRIDGE_BUSY`. The asynchronous deadline is 120 seconds. Use the ID from the start reply. `ping` reports shared status and may refer to another workflow.
 
 ### `poll_scan`
 
@@ -367,20 +367,20 @@ Returns `scan_id` with `status` of `running`, `completed` with `count`, or `fail
 
 ### `next_scan`
 
-`next_scan(value: str | None=None, scan_type: str='exact', value2: str | None=None)`
+`next_scan(value: str | None=None, scan_type: str='exact', value2: str | None=None, scan_id: str='')`
 
 Refine the default scan in place. `unknown` is only valid on the first scan. If native refinement fails, start a new scan.
 
-Result fields include `count`.
+Result fields include `count` and a replacement `scan_id`. Use the replacement for every subsequent page or refinement.
 
 Use `scan_type` here. Named scans use `scan_option`. Use `exact`, `between`, `bigger`, `smaller`, `increased`, `decreased`, `increased_by`, `decreased_by`, `changed` or `unchanged`.
 
 ```json
-{"method": "next_scan", "params": {"value": "95", "scan_type": "exact"}}
+{"method": "next_scan", "params": {"scan_id": "example-A", "value": "95", "scan_type": "exact"}}
 ```
 
 ```json
-{"success": true, "count": 3}
+{"success": true, "count": 3, "scan_id": "example-B"}
 ```
 
 ### `aob_scan`

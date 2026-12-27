@@ -19,6 +19,7 @@ import win32file
 import winerror
 import struct
 import json
+import os
 import time
 import sys
 from pathlib import Path
@@ -41,6 +42,8 @@ class MCPTestClient:
     def __init__(self):
         self.handle = None
         self.request_id = 0
+        self._interval = 1 / max(1, int(os.getenv("CE_MCP_TOOL_RATE", "16")))
+        self._next_send = 0.0
         
     def connect(self) -> bool:
         # PipeWorker destroys the previous client's pipe and waits 50 ms
@@ -89,6 +92,12 @@ class MCPTestClient:
         if params is None:
             params = {}
         
+        # Include the target checks above in the same budget as commands and
+        # cleanup. Pace before sending so no mutation ever has to be replayed.
+        delay = self._next_send - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        self._next_send = time.monotonic() + self._interval
         self.request_id += 1
         request = {
             "jsonrpc": "2.0",

@@ -20,6 +20,8 @@ Boolean environment variables accept `1`/`true`/`yes` (enabled) and `0`/`false`/
 | `CE_MCP_ALLOW_INJECTION` | *from profile* (`0` in `analyze`) | Python + Lua | Override `inject_dll`, `inject_dotnet_dll`, `execute_code*`, `execute_method`, `compile_c_code`, `compile_cs_code`, and injection AutoAssembler directives (`{$c}`, `{$ccode}`, `loadlibrary(`, `createthread(`, `createthreadandwait(`, `loadbinary(`). |
 | `CE_MCP_ALLOW_FS_WRITE` | *from profile* (`0` in `analyze`) | Python + Lua | Override `delete_file`, `write_region_to_file`, and `save_table`. |
 | `CE_MCP_TOOL_GROUPS` | *all* (191 tools) | Python | Comma-separated list of presets (`triage`, `re`, `safe`, `readonly`) and/or group names to filter registered MCP tools and reduce LLM context tokens. |
+| `CE_MCP_TOOL_RATE` | `16` | Python + Lua | Sustained calls per second, integer from 1 through 10000. |
+| `CE_MCP_TOOL_BURST` | `32` | Python + Lua | Maximum accumulated calls and initial allowance, integer from 1 through 10000. |
 | `CE_MCP_LOG_LEVEL` | `INFO` | Python | Server logging level on stderr, for example `DEBUG` or `WARNING`. |
 | `CE_MCP_TLS_CERT` | *unset* | Relay | Default PEM certificate path for `--tls-cert`. |
 | `CE_MCP_TLS_KEY` | *unset* | Relay | Default PEM key path for `--tls-key`. |
@@ -32,6 +34,10 @@ Boolean environment variables accept `1`/`true`/`yes` (enabled) and `0`/`false`/
 | `CE_MCP_TCP_CA` | *unset* | Python | Optional path to a CA bundle or self-signed server certificate PEM file for verifying the TCP relay TLS certificate. |
 
 ---
+
+## Tool rate limits
+
+Each MCP server shares one allowance across its tools, including local knowledge queries. Cheat Engine independently applies a second allowance to bridge commands across clients and reconnects. Set the environment in both processes before launch to tune both limits. Each allowance refills continuously up to its burst. Excess calls return `RATE_LIMITED` immediately. Wait at least one refill interval (1 / rate seconds) before retrying and back off if other calls are active. Discovery, resources, prompts and cancellation do not spend this allowance.
 
 ## Security Profiles
 
@@ -88,7 +94,7 @@ For daily work set `CE_MCP_TOOL_GROUPS=triage` and restart the client. The `read
 | `triage` | Compact RE starter set (process, read/write, scan, disasm, inspect/diff, HW BP, DBVM watch, pointer walk-back, knowledge) | **38** |
 | `re` | `core`, `scan`, `analysis`, `debug`, `dbvm`, `knowledge` | **109** |
 | `safe` | `core`, `scan`, `analysis`, `debug`, `dbvm`, `table`, `knowledge` | **122** |
-| `readonly` | All tools in `_READ_ONLY_TOOLS` (read-only + hit/watch polling) + `ping` + `knowledge` | **94** |
+| `readonly` | Read-only tools including `ping` and `knowledge`. Excludes `get_breakpoint_hits` and `poll_dbvm_watch`, which can clear events. | **92** |
 
 ### Individual Groups
 
@@ -128,10 +134,10 @@ python MCP_Server/ce_tcp_relay.py --help
 | `--host` | `127.0.0.1` | TCP bind address (IPv4 or IPv6, e.g. `127.0.0.1`, `::1`, `0.0.0.0`). |
 | `--port` | `9876` | TCP bind port (`1..65535`). |
 | `--pipe` | `\\.\pipe\CE_MCP_Bridge_v99` | Target Windows named pipe path. |
-| `--token` | `$env:CE_MCP_TCP_TOKEN` (empty) | When configured, clients must send a matching token. The relay uses `--token` first, then `--token-file`, then the environment. Prefer `CE_MCP_TCP_TOKEN` or `--token-file` to avoid exposing secrets in process listings. |
-| `--token-file` | *unset* | Path to a file containing the shared authentication token (trimmed). Preferred over `--token`. |
+| `--token` | `$env:CE_MCP_TCP_TOKEN` (empty) | An explicit blank `--token` is rejected before binding. When configured, clients must send a matching token. The relay uses `--token` first, then `--token-file`, then the environment. Prefer `CE_MCP_TCP_TOKEN` or `--token-file` to avoid exposing secrets in process listings. |
+| `--token-file` | *unset* | UTF-8 token file with optional BOM. The relay trims whitespace and rejects an empty, unreadable or invalid file before binding. |
 | `--tls-cert` | `CE_MCP_TLS_CERT` | Path to a PEM certificate file to enable TLS on the TCP listener (must be paired with `--tls-key`). |
 | `--tls-key` | `CE_MCP_TLS_KEY` | Path to the PEM private key file matching `--tls-cert`. |
-| `--pipe-timeout` | `60` | Seconds allowed for a pipe exchange. Use `0` to disable this deadline. |
-| `--idle-timeout` | `120` | Seconds before disconnecting an idle TCP client (`0` disables idle timeout). |
+| `--pipe-timeout` | `60` | Finite, nonnegative seconds allowed for a pipe exchange. Use `0` to disable this deadline. |
+| `--idle-timeout` | `120` | Finite, nonnegative seconds before disconnecting an idle TCP client (`0` disables idle timeout). |
 | `--allow-unauthenticated` | `false` | Explicitly allow binding to a non-loopback address without `--token` / `--token-file` (**unsafe**). |

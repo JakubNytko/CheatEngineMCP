@@ -37,6 +37,8 @@ cheatengine-mcp-bridge/
 │   │   └── topics/*.json              # 10 modular Cheat Engine & Windows topic files
 │   └── tests/
 │       ├── test_offline_contracts.py  # Security, IPC and relay regression tests
+│       ├── test_relay_tls.py          # Real loopback TLS with a simulated pipe
+│       ├── test_diagnostic.py         # Diagnostic behavior with synthetic peers
 │       ├── test_documentation.py      # Reference links, signatures, examples and wire aliases
 │       ├── test_mcp_contracts.py      # Public tool, schema and result contracts
 │       ├── fixtures/catalog.json      # Normalized catalog for compatibility checks
@@ -91,7 +93,7 @@ There is no code generator; `MCP_Server/ce_mcp_bridge.lua` and `MCP_Server/mcp_c
 - **32/64-bit portability:** Always branch on `targetIs64Bit()` / `getArchInfo()` and use `readPointer()` for pointer-sized reads.
 - **Pagination:** List-returning commands should accept `offset` and `limit` and return `{ success, total, offset, limit, returned, <key> }`.
 - **No `stdout` pollution in Python:** Never call `print()` to `sys.stdout` in `mcp_cheatengine.py`; use `debug_log()` (`sys.stderr`).
-- Leave stdio framing to the SDK. Use public SDK methods and snake_case Python attributes. Serialize with `by_alias=True` when comparing wire fields.
+- Keep stdio preflight and descriptor isolation in `mcp_contract.py`. The SDK owns serialization and stdout. Prefer public SDK methods and snake_case Python attributes. See the [version and regression notes](mcp-compliance.md#verification-and-release-limits). Serialize with `by_alias=True` when comparing wire fields.
 - **Shared wire constants:** Keep `PIPE_NAME` synchronized between `MCP_Server/bridge_protocol.py` and `MCP_Server/ce_mcp_bridge.lua`.
 
 ---
@@ -152,7 +154,7 @@ The offline suite covers Python/Lua tool parity, MCP `ToolAnnotations`, security
 python -m unittest discover -s MCP_Server/tests -v
 ```
 
-The raw stdio suite checks discovery, all four legacy revisions, cache fields, byte framing, error codes, cancellation, fallback and shutdown. It includes a deliberately silent discovery peer and waits through the SDK probe timeout. Windows also runs the four relay tests and two live-client connection tests with mocked pipe opens.
+The raw stdio suite checks discovery, all four legacy revisions, cache fields, byte framing, error codes, cancellation, fallback and shutdown. It includes a deliberately silent discovery peer and waits through the SDK probe timeout. On Windows, install the development dependencies (`python -m pip install -e ".[windows,dev]"`). The [TLS tests](../MCP_Server/tests/test_relay_tls.py) generate a temporary CA and localhost certificate with `cryptography`, bind only to loopback and replace the pipe exchange with a fixture. Other tests cover the connection cap, authentication timeout, rate limit, pipe framing and live-client pacing.
 
 `MCP_Server/tests/fixtures/catalog.json` records ordered tool names with each input schema and annotation object, preset membership, resource and template MIME types, and prompt arguments. It was normalized from SDK 1.30.0 by dropping generated schema titles and accepting null for 39 optional fields. Review fixture changes against intended API changes. Every string output schema is checked separately. No CE backend is needed.
 
@@ -173,7 +175,7 @@ lua MCP_Server/test_pointer_parse.lua
 lua MCP_Server/test_bridge_contracts.lua
 ```
 
-*(Extracts and tests the `-- >>> BEGIN UNIT-24` ... `END UNIT-24` slice from `ce_mcp_bridge.lua`.)*
+The pointer test extracts Unit 24. The bridge harness simulates CE APIs and exercises the pipe worker during idle and connected shutdown.
 
 ### 4. Live Integration Tests (Requires Cheat Engine + Attached Process)
 
@@ -184,7 +186,9 @@ python check-connection.py
 python MCP_Server/test_mcp.py
 ```
 
-The live test client retries only the initial pipe open during the short interval when CE replaces the diagnostic connection. It never replays requests.
+Run the live suite directly on Windows with the relay and other clients stopped. Keep `CE_MCP_TOOL_RATE` in sync with the CE process. The test client spaces every frame, including PID checks and cleanup, at the configured rate (16 per second by default). It retries only the initial pipe open during the short interval when CE replaces the diagnostic connection. It never replays a request.
+
+To verify reload, close the test client and require `StopMCPBridge()` to return true. Reload the Lua file, repeat the diagnostic and confirm the PID and policy again. See [shutdown troubleshooting](troubleshooting-and-security.md) if a worker is still connected.
 
 The diagnostic compares the profile and all eight boolean flags. Missing or malformed policy data is reported as a mismatch. Connectivity and policy agreement are separate results. Under the default `analyze` profile the suite skips Lua execution and kernel probes. A passing run covers only the executed checks.
 

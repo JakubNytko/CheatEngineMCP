@@ -1,5 +1,6 @@
 """Raw subprocess tests. Keep framing and protocol assertions independent of SDK models."""
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -7,6 +8,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from jsonschema import Draft202012Validator, FormatChecker
 from mcp import Client, MCPError, StdioServerParameters
 
 SERVER = Path(__file__).resolve().parents[1] / "mcp_cheatengine.py"
@@ -19,7 +21,29 @@ CACHEABLE = ("server/discover", "tools/list", "resources/list", "resources/templ
              "prompts/list", "resources/read")
 
 
+SCHEMA_NAMES = {
+    "server/discover": "Discover", "tools/list": "ListTools", "tools/call": "CallTool",
+    "prompts/list": "ListPrompts", "prompts/get": "GetPrompt", "resources/list": "ListResources",
+    "resources/templates/list": "ListResourceTemplates", "resources/read": "ReadResource",
+}
+
+
 class TestStdio(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = None
+        if path := os.environ.get("CE_MCP_SCHEMA_FILE"):
+            data = Path(path).read_bytes()
+            if hashlib.sha256(data).hexdigest() != "5f1f428cc8902fd3c3ecacf35dba3c1befe968a37767cc5e25d035764981f039":
+                raise ValueError("Unexpected MCP 2026-07-28 schema digest")
+            cls.schema = json.loads(data)
+            Draft202012Validator.check_schema(cls.schema)
+
+    def check_schema(self, name, response):
+        if self.schema:
+            schema = {"$defs": self.schema["$defs"], "$ref": "#/$defs/" + name}
+            Draft202012Validator(schema, format_checker=FormatChecker()).validate(response)
+
     async def asyncSetUp(self):
         # Keep asyncio's verbose subprocess diagnostics out of CI output.
         asyncio.get_running_loop().set_debug(False)
@@ -83,11 +107,14 @@ class TestStdio(unittest.IsolatedAsyncioTestCase):
         reply = await self.receive()
         self.assertEqual(reply["id"], request_id)
         if error is not None:
+            self.check_schema("JSONRPCErrorResponse", reply)
             self.assertEqual(reply.get("error", {}).get("code"), error, str(reply)[:500])
             return reply["error"]
         self.assertIn("result", reply)
         result = reply["result"]
         if meta is not None:
+            self.check_schema(SCHEMA_NAMES[method] + "ResultResponse", reply)
+            self.check_schema(SCHEMA_NAMES[method] + "Result", result)
             self.assertEqual(result["resultType"], "complete")
             self.assertEqual(result["_meta"][SERVER_INFO], IDENTITY)
             if method in CACHEABLE:
@@ -104,6 +131,94 @@ class TestStdio(unittest.IsolatedAsyncioTestCase):
         value = json.loads(raw)
         self.assertEqual(value["success"], not failed)
         return value
+
+    async def test_malformed_opening_and_recovery(self):
+        async with self.server():
+            await self.request("prompts/list", meta=None, error=-32602)
+            await self.request("initialize", meta=None, error=-32602)
+            await self.send("notifications/fixture", {}, notify=True)
+            for raw, code, ident in (
+                (b'{"bad"', -32700, None), (b'\xff', -32700, None), (b'[]', -32600, None),
+                (b'{"jsonrpc":"2.0","id":"readable"}', -32600, "readable"),
+                (b'{"jsonrpc":"2.0","id":true,"method":"tools/list"}', -32600, None),
+                (b'{"jsonrpc":"2.0","id":null,"method":"tools/list"}', -32600, None),
+                (b'{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}', -32600, None),
+            ):
+                self.proc.stdin.write(raw + b"\n")
+                await self.proc.stdin.drain()
+                reply = await self.receive()
+                self.assertEqual(reply["error"]["code"], code)
+                self.assertEqual(reply.get("id"), ident)
+                if ident is None:
+                    self.assertNotIn("id", reply)
+                self.check_schema("JSONRPCErrorResponse", reply)
+                await self.request("prompts/list")
+            await self.request("initialize", meta=None, error=-32022)
+            await self.request("server/discover")
+
+    async def test_cursors_uris_and_prompt_data(self):
+        async with self.server():
+            for method in ("tools/list", "prompts/list", "resources/list", "resources/templates/list"):
+                for cursor in (None, "", "never-issued"):
+                    await self.request(method, {"cursor": cursor}, error=-32602)
+            for segment in ("bad name", "%ZZ", "%", "%0Adata", "x%2Fy", "%252F", "..", "a/b", "x?y", "x#z"):
+                await self.request("resources/read", {"uri": "ce://knowledge/tool/" + segment}, error=-32602)
+            for path in ("topic/ce%2Dmemory-scanning", "category/cheat%2Dengine", "tool/%70ing"):
+                res = await self.request("resources/read", {"uri": "ce://knowledge/" + path})
+                self.assertTrue(res["contents"][0]["text"])
+            for name, valid, bad in (
+                ("workflow_find_and_trace_value", {"target_description": '生命 "α" `'},
+                 [{"target_description": "a\n9. text"}, {"value_type": "bogus"}, {"target_description": ""}]),
+                ("workflow_pointer_walkback", {"target_address": '["sample.exe"+10]+4', "max_depth": "16"},
+                 [{"max_depth": d} for d in ("-1", "0", "17", "x", 3)] + [{"target_address": "abc()"}]),
+                ("workflow_author_cheat_table", {"feature_name": "Σ", "target_process": "示例.exe"},
+                 [{"feature_name": "x"*257}, {"target_process": "a\u2028b"}, {"feature_name": "x\x00y"}]),
+            ):
+                result = await self.request("prompts/get", {"name": name, "arguments": valid})
+                message, = result["messages"]
+                self.assertEqual((message["role"], message["content"]["type"]), ("user", "text"))
+                text = message["content"]["text"]
+                values = json.loads(text.splitlines()[-1])
+                self.assertEqual({k: values[k] for k in valid}, valid)
+                for invalid in [*bad, {"unknown": "x"}]:
+                    await self.request("prompts/get", {"name": name, "arguments": {**valid, **invalid}}, error=-32602)
+
+    async def test_tool_envelopes_and_modern_scan_ids(self):
+        async with self.server(bootstrap="""
+import mcp_cheatengine as srv
+def send(name, params=None):
+    return {'success': True, 'params': params}
+srv.ce_client.send_command = send
+srv.mcp.run()
+"""):
+            for args in (None, [], 0):
+                await self.request("tools/call", {"name": "ping", "arguments": args}, error=-32602)
+            self.payload(await self.request("tools/call", {"name": "ping"}))
+            for name in ("next_scan", "get_scan_results"):
+                for args in ({}, {"scan_id": ""}, {"scan_id": None}):
+                    result = await self.request("tools/call", {"name": name, "arguments": args})
+                    self.assertEqual(self.payload(result, failed=True)["error_code"], "INVALID_PARAMS")
+                result = await self.request("tools/call", {"name": name, "arguments": {"scan_id": "opaque"}})
+                self.assertEqual(self.payload(result)["params"]["scan_id"], "opaque")
+            for limit in (2, 2.0, "2", True, 1.5, None, {}):
+                result = await self.request("tools/call", {
+                    "name": "search_knowledge", "arguments": {"query": "scan", "limit": limit},
+                })
+                self.payload(result, failed=limit != 2)
+
+    async def test_exhausted_budget_keeps_non_tool_requests_available(self):
+        async with self.server(bootstrap="""
+import mcp_cheatengine as srv
+srv.mcp._budget = srv.ToolBudget(1, 1, clock=lambda: 0)
+srv.mcp.run()
+"""):
+            self.payload(await self.request("tools/call", {"name": "search_knowledge", "arguments": {"query": "x"}}))
+            for name in ("ping", "search_knowledge"):
+                result = await self.request("tools/call", {"name": name, "arguments": {"query": "x"}})
+                self.assertEqual(self.payload(result, failed=True)["error_code"], "RATE_LIMITED")
+            await self.send("notifications/cancelled", {"requestId": "absent"}, notify=True)
+            await self.request("server/discover")
+            await self.request("resources/read", {"uri": "ce://knowledge/index"})
 
     async def test_modern_discovery_and_catalogs(self):
         async with self.server():
@@ -165,10 +280,14 @@ class TestStdio(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_revisions(self):
         for version, group, count in (
             ("2024-11-05", "triage", 38), ("2025-03-26", "safe", 122),
-            ("2025-06-18", "re", 109), ("2025-11-25", "readonly", 94),
+            ("2025-06-18", "re", 109), ("2025-11-25", "readonly", 92),
         ):
             with self.subTest(version=version):
-                async with self.server(group):
+                async with self.server(group, bootstrap="""
+import mcp_cheatengine as srv
+srv.ce_client.send_command = lambda name, params: {"success": True, "params": params}
+srv.mcp.run()
+"""):
                     info = await self.request("initialize", {
                         "protocolVersion": version, "clientInfo": {"name": "test", "version": "1"}, "capabilities": {},
                     }, meta=None)
@@ -177,6 +296,11 @@ class TestStdio(unittest.IsolatedAsyncioTestCase):
                     await self.send("notifications/initialized", {}, notify=True)
                     tools = await self.request("tools/list", meta=None)
                     self.assertEqual(len(tools["tools"]), count)
+                    for tool in tools["tools"]:
+                        if tool["name"] in {"next_scan", "get_scan_results"}:
+                            self.assertNotIn("scan_id", tool["inputSchema"].get("required", []))
+                            reply = await self.request("tools/call", {"name": tool["name"]}, meta=None)
+                            self.assertNotIn("scan_id", self.payload(reply)["params"])
                     result = await self.request("tools/call", {
                         "name": "get_knowledge_topic", "arguments": {"topic_id": "unknown"},
                     }, meta=None)

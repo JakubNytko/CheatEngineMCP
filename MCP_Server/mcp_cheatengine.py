@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -26,8 +27,11 @@ if _SCRIPT_DIR not in sys.path:
 with redirect_stdout(sys.stderr):
     import anyio
     from mcp import MCPError, types
+    from jsonschema import Draft202012Validator
+    from referencing import Registry
     from mcp.server import MCPServer
-    from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+    from mcp_contract import LEGACY, ToolBudget, checked_stdio, validate_request, workflow
+    from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError, UnexpectedToolError
     from mcp.types import ToolAnnotations
 
     try:
@@ -249,15 +253,15 @@ _IDEMPOTENT_METHODS = _LOCAL_TOOLS | frozenset({
     "get_foreground_process", "get_opened_process_id", "get_opened_process_handle",
 })
 
-# Non-destructive read-only tools for MCP ToolAnnotations (includes poll/hit queries)
+# Non-destructive read-only tools for MCP ToolAnnotations (exclude queries that can consume buffered events)
 _READ_ONLY_TOOLS = _IDEMPOTENT_METHODS | frozenset({
-    "get_breakpoint_hits", "poll_dbvm_watch", "sample_addresses",
+    "sample_addresses",
     "scan_pointers_to", "prepare_hook", "export_table_xml",
 })
 
 # Destructive / side-effecting tools for MCP ToolAnnotations
 _DESTRUCTIVE_TOOLS = frozenset({
-    "start_scan",
+    "start_scan", "scan_all", "next_scan", "get_breakpoint_hits", "poll_dbvm_watch",
     "write_integer", "write_memory", "write_string", "write_process_memory_cr3",
     "dbk_writes_ignore_write_protection", "auto_assemble", "set_memory_record_value",
     "set_memory_record_active",
@@ -473,10 +477,17 @@ class CEBridgeClient:
                 req_id = next(self._id_counter)
                 request = {
                     "jsonrpc": "2.0",
-                    "method": method,
+                    # An older bridge must reject a guarded call instead of
+                    # silently using whichever scan happens to be current.
+                    "method": (method + "_by_id" if method in {"next_scan", "get_scan_results"}
+                               and params and params.get("scan_id") else method),
                     "params": params or {},
                     "id": req_id
                 }
+                if method in {"scan_all", "start_scan", "next_scan"} and not LEGACY.get():
+                    # Supplied only by this trusted front end. Never take the
+                    # new identity from a public tool argument.
+                    request["params"] = {**request["params"], "_scan_token": secrets.token_urlsafe(24)}
                 if method in _DEFERRED:
                     remaining = self._remaining_timeout(deadline, method)
                     budget = 20000 if remaining is None else int(min(20, remaining - 1) * 1000)
@@ -526,7 +537,14 @@ class CEBridgeClient:
                         return _format_rpc_error(err_obj)
                     _logger.debug("req_id=%d method=%s status=ok duration_ms=%.1f", req_id, method, dur_ms)
                     if 'result' in response:
-                        return response['result']
+                        result = response['result']
+                        token = request["params"].get("_scan_token")
+                        if token and isinstance(result, dict) and result.get("success") and result.get("scan_id") != token:
+                            return {
+                                "success": False, "error_code": "BRIDGE_PROTOCOL_ERROR",
+                                "error": "Scan identity unconfirmed. Reload the matching Lua bridge before continuing.",
+                            }
+                        return result
 
                     return response
 
@@ -719,7 +737,7 @@ class CETcpBridgeClient(CEBridgeClient):
                 auth_payload = json.dumps({"auth_token": self.token}).encode("utf-8")
                 auth_resp = self._exchange_once(auth_payload, deadline, "tcp_auth")
                 if not isinstance(auth_resp, dict) or not auth_resp.get("success"):
-                    _logger.warning("TCP relay authentication rejected: %s", auth_resp)
+                    _logger.warning("TCP relay authentication rejected")
                     self.close()
                     return False
             return True
@@ -966,10 +984,28 @@ def _tool_result(raw: str) -> types.CallToolResult:
     except ValueError:
         # format_result also accepts unstructured text.
         payload = None
+    failed = isinstance(payload, dict) and payload.get("success") is False
+    if failed:
+        code = payload.get("error_code")
+        message = payload.get("error")
+        # Older scripts may include native exception locations and tracebacks
+        # even on a domain error. Never filter successful, requested tool data.
+        diagnostic = isinstance(message, str) and re.search(
+            r"[\x00-\x1f\x7f]|\.lua:\d+:|\[string .+?\]:\d+:|[A-Za-z]:[\\/]", message
+        )
+        if code == "INTERNAL_ERROR" or diagnostic:
+            safe = {
+                "success": False,
+                "error_code": code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z_0-9]*", code) else "INTERNAL_ERROR",
+                "error": "Internal bridge error" if code == "INTERNAL_ERROR" else "Bridge operation failed",
+            }
+            if type(payload.get("rpc_code")) is int:
+                safe["rpc_code"] = payload["rpc_code"]
+            raw = format_result(safe)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=raw)],
         structured_content={"result": raw},
-        is_error=isinstance(payload, dict) and payload.get("success") is False,
+        is_error=failed,
     )
 
 
@@ -986,16 +1022,47 @@ class CEMCPServer(MCPServer):
         self._allowed_tools = allowed_tools
         self._filtered_tool_count = 0
         self._registered_tool_count = 0
+        self._budget = ToolBudget.from_env()
+        self._validators = {}
+
+    async def run_stdio_async(self):
+        async with checked_stdio() as (read, write):
+            server = self._lowlevel_server
+            await server.run(read, write, server.create_initialization_options())
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if not LEGACY.get():
+            for tool in tools:
+                if tool.name in {"next_scan", "get_scan_results"}:
+                    schema = tool.input_schema
+                    properties = dict(schema["properties"])
+                    properties["scan_id"] = {"type": "string", "minLength": 1}
+                    tool.input_schema = {
+                        **schema, "properties": properties, "required": [*schema.get("required", []), "scan_id"],
+                    }
+        return tools
 
     async def call_tool(self, name, arguments, context=None):
+        legacy = LEGACY.get()
+        if legacy not in self._validators:
+            self._validators[legacy] = {
+                tool.name: Draft202012Validator(tool.input_schema, registry=Registry())
+                for tool in await self.list_tools()
+            }
+        validator = self._validators[legacy].get(name)
+        if validator is None:
+            raise MCPError(types.INVALID_PARAMS, "Unknown tool")
+        if not self._budget.admit():
+            return _tool_failure("RATE_LIMITED", "Tool rate limit reached. Retry later.")
+        if not validator.is_valid(arguments):
+            return _tool_failure("INVALID_PARAMS", "Arguments do not match the advertised input schema")
         try:
             return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError:
+            return _tool_failure("INTERNAL_ERROR", "Unexpected bridge error")
         except ToolError:
-            # The SDK groups unknown tools with invalid arguments. Only the
-            # former is a protocol error. Consult the public catalog on failure.
-            if not any(tool.name == name for tool in await self.list_tools()):
-                raise MCPError(types.INVALID_PARAMS, "Unknown tool") from None
-            raise
+            return _tool_failure("INVALID_PARAMS", "Invalid tool arguments")
 
     def tool(self, name=None, title=None, description=None, annotations=None, icons=None, meta=None, structured_output=None):
         def decorator(fn):
@@ -1024,16 +1091,16 @@ class CEMCPServer(MCPServer):
                     return await anyio.to_thread.run_sync(functools.partial(invoke, *args, **kwargs))
                 except MCPError:
                     raise
-                except BridgeBusyError as exc:
-                    return _tool_failure("BRIDGE_BUSY", str(exc))
-                except TimeoutError as exc:
-                    return _tool_failure("TIMEOUT", str(exc))
-                except BridgeResponseError as exc:
-                    return _tool_failure("BRIDGE_PROTOCOL_ERROR", str(exc))
-                except ConnectionError as exc:
-                    return _tool_failure("BRIDGE_UNAVAILABLE", str(exc))
+                except BridgeBusyError:
+                    return _tool_failure("BRIDGE_BUSY", "Bridge is busy. Retry later.")
+                except TimeoutError:
+                    return _tool_failure("TIMEOUT", "Bridge timed out. Check operation status before retrying.")
+                except BridgeResponseError:
+                    return _tool_failure("BRIDGE_PROTOCOL_ERROR", "Invalid bridge response")
+                except ConnectionError:
+                    return _tool_failure("BRIDGE_UNAVAILABLE", "Check the bridge connection and configuration")
                 except Exception:
-                    _logger.exception("Unhandled error in MCP tool '%s'", tool_name)
+                    _logger.error("Unhandled error in MCP tool '%s'", tool_name)
                     return _tool_failure("INTERNAL_ERROR", "Unexpected bridge error")
 
             super(CEMCPServer, self).tool(
@@ -1045,6 +1112,7 @@ class CEMCPServer(MCPServer):
                 meta=meta,
                 structured_output=structured_output,
             )(async_wrapper)
+            self._validators.clear()
             self._registered_tool_count += 1
             return fn
 
@@ -1057,7 +1125,7 @@ MCP_SERVER_INSTRUCTIONS = (
     "Built-in Cheat Engine & Windows memory-management documentation is available without external prompts via "
     "MCP resources (ce://knowledge/index, ce://knowledge/topic/{topic_id}, ce://knowledge/tool/{tool_name}) "
     "and via the local tools search_knowledge and get_knowledge_topic. "
-    "Use start_scan then poll_scan for long scans. Check ping for a lost scan_id. "
+    "Use start_scan then poll_scan for long scans. Pass the returned scan_id to next_scan and get_scan_results. Each refinement returns a new ID. "
     "Prefer batch_read, sample_addresses and bounded trace_access_once. Manual watches expire after 60s by default. "
     "AVOID GUI-blocking tools in automated workflows: pointer_rescan, show_message, input_query, and "
     "show_selection_list block Cheat Engine's UI thread; use analyze_pointer_access + validate_pointer_chains "
@@ -1079,6 +1147,7 @@ mcp = CEMCPServer(
     version=MCP_SERVER_VERSION,
     instructions=MCP_SERVER_INSTRUCTIONS,
     allowed_tools=_INITIAL_ALLOWED_TOOLS,
+    middleware=[validate_request],
     subscriptions=False,
 )
 
@@ -1272,7 +1341,8 @@ def scan_all(value: str | None = None, type: str = "dword", protection: str = "+
              alignment: str | None = None, start_address: str | None = None,
              stop_address: str | None = None, module: str | None = None) -> str:
     """First scan in a module or inclusive range. Use alignment="1" for packed values.
-    Refine unknown with next_scan. For floats use between with value and value2.
+    Pass scan_id to next_scan or get_scan_results. Modern IDs expire after one hour, replacement,
+    refinement, target change or bridge restart. For floats use between with value and value2.
     Prefer start_scan for long work. Legacy CE builds may block the GUI.
     """
     return _first_scan("scan_all", locals())
@@ -1283,7 +1353,9 @@ def start_scan(value: str | None = None, type: str = "dword", protection: str = 
                scan_option: str = "exact", value2: str | None = None,
                alignment: str | None = None, start_address: str | None = None,
                stop_address: str | None = None, module: str | None = None) -> str:
-    """Start an asynchronous first scan with scan_all semantics. Poll scan_id for up to 120s."""
+    """Start a scan. Poll scan_id for up to 120s, then use it to page or refine the results.
+    Modern IDs expire after one hour, replacement, refinement, target change or bridge restart.
+    """
     return _first_scan("start_scan", locals())
 
 
@@ -1369,28 +1441,40 @@ def export_table_xml() -> str:
 
 # <<< END UNIT-25 >>>
 @mcp.tool()
-def get_scan_results(offset: int = 0, limit: int = 100, max: int | None = None) -> str:
-    """Get results from the last 'scan_all' operation.
+def get_scan_results(offset: int = 0, limit: int = 100, max: int | None = None, scan_id: str = "") -> str:
+    """Page the results identified by scan_id from a completed scan or refinement.
 
     Args:
         offset: Start index for pagination (default 0).
         limit: Maximum results to return (default 100, max 10000). Preferred over 'max'.
         max: Deprecated alias for 'limit'. Use 'limit' instead.
+        scan_id: Required on modern MCP. Use the latest ID returned to this workflow.
 
-    Returns JSON with: success, total, offset, limit, returned, results.
+    Returns JSON with: success, scan_id, total, offset, limit, returned, results.
     """
     if not _between(offset, 0, 2**53 - 1) or not _between(limit, 1, 10000) or (
         max is not None and not _between(max, 1, 10000)
     ):
         return _invalid("Invalid scan page")
-    return format_result(ce_client.send_command("get_scan_results", {"offset": offset, "limit": limit, "max": max}))
+    return _retained_scan("get_scan_results", scan_id, {"offset": offset, "limit": limit, "max": max})
+
+
+def _retained_scan(method, scan_id, params):
+    if not scan_id and not LEGACY.get():
+        return _invalid("Expected scan_id")
+    if scan_id:
+        params["scan_id"] = scan_id
+    return format_result(ce_client.send_command(method, params))
+
 
 @mcp.tool()
-def next_scan(value: str | None = None, scan_type: str = "exact", value2: str | None = None) -> str:
-    """Refine the previous scan, including unknown initial values. For floats use between with two bounds.
-    Legacy CE builds may block the GUI.
+def next_scan(value: str | None = None, scan_type: str = "exact", value2: str | None = None, scan_id: str = "") -> str:
+    """Refine scan_id, including unknown initial scans. Use the replacement scan_id for later requests.
+    Modern IDs expire after one hour, replacement, refinement, target change or bridge restart.
+    For floats use between with two bounds. Legacy CE builds may block the GUI.
 
     Args:
+        scan_id: Required on modern MCP. Use the latest ID returned to this workflow.
         value: Value to compare against. Not needed for increased/decreased/changed/unchanged.
         scan_type: exact, between, bigger, smaller, increased, decreased, increased_by, decreased_by, changed, unchanged.
         value2: Upper bound for 'between'. Alternatively pass both bounds in value as "min,max" (e.g. "0,1").
@@ -1400,9 +1484,7 @@ def next_scan(value: str | None = None, scan_type: str = "exact", value2: str | 
         "increased_by", "decreased_by", "changed", "unchanged",
     ):
         return _invalid("Invalid refinement option")
-    return format_result(ce_client.send_command("next_scan", {
-        "value": value, "scan_type": scan_type, "value2": value2
-    }))
+    return _retained_scan("next_scan", scan_id, {"value": value, "scan_type": scan_type, "value2": value2})
 
 @mcp.tool()
 def write_integer(address: str, value: int | float, type: str = "dword") -> str:
@@ -1657,7 +1739,7 @@ def stop_dbvm_watch(address: str) -> str:
 
 @mcp.tool()
 def poll_dbvm_watch(address: str, max_results: int = 1000, clear: bool = True) -> str:
-    """Poll DBVM watch logs WITHOUT stopping. Returns instruction and full register state at each hit."""
+    """Poll DBVM watch logs without stopping. Clears the log by default when supported. Use clear=False to retain it."""
     return format_result(ce_client.send_command("poll_dbvm_watch", {
         "address": address,
         "max_results": max_results,
@@ -3450,12 +3532,13 @@ def get_knowledge_topic(topic_id: str, section_id: str | None = None) -> str:
     description="Step-by-step workflow to locate a dynamic value in memory and trace the instructions accessing it.",
 )
 def workflow_find_and_trace_value(target_description: str, value_type: str = "dword") -> str:
-    return (
-        f"Locate and trace '{target_description}' (type: {value_type}) in the attached process:\n"
+    return workflow(
+        "workflow_find_and_trace_value", {"target_description": target_description, "value_type": value_type},
+        "Locate and trace the described value in the attached process.\n"
         "1. Check ping() and the authorized PID. Use the triage or re preset.\n"
-        f"2. Use start_scan with type='{value_type}' and the observed value, then poll_scan with its scan_id. "
+        "2. Use start_scan with the supplied value_type and the observed value, then poll_scan with its scan_id. "
         "Use scan_option='unknown' without a value when necessary. Use alignment='1' for packed fields.\n"
-        "3. Change the test value and refine with next_scan, then get_scan_results(limit=20).\n"
+        "3. Change the test value and refine with next_scan(scan_id=...). Pass its new scan_id to get_scan_results(limit=20).\n"
         "4. Compare numeric entries with batch_read or sample_addresses.\n"
         "5. Use trace_access_once for an aligned four-byte candidate. A reported IP may follow the access.\n"
         "6. Verify the instruction with disassemble before interpreting registers."
@@ -3467,12 +3550,13 @@ def workflow_find_and_trace_value(target_description: str, value_type: str = "dw
     description="Step-by-step workflow to resolve a stable static pointer chain from a dynamic address without GUI-blocking pointer_rescan.",
 )
 def workflow_pointer_walkback(target_address: str, max_depth: int = 4) -> str:
-    return (
-        f"Perform a deterministic pointer walk-back from dynamic address `{target_address}` (max depth: {max_depth}):\n"
+    return workflow(
+        "workflow_pointer_walkback", {"target_address": target_address, "max_depth": str(max_depth)},
+        "Perform a deterministic pointer walk-back from target_address.\n"
         "1. Use triage or re. Avoid GUI-blocking pointer_rescan.\n"
-        f"2. Find storage candidates with scan_pointers_to(target='{target_address}').\n"
+        "2. Find storage candidates with scan_pointers_to using target_address.\n"
         "3. Use analyze_pointer_access only with a verified access instruction and its register snapshot.\n"
-        f"4. Walk back from each storage address up to {max_depth} levels. Record offsets in top-down order.\n"
+        "4. Walk back from each storage address up to max_depth levels. Record offsets in top-down order.\n"
         "5. Validate module-relative chains with validate_pointer_chains against a reacquired target after restart."
     )
 
@@ -3482,9 +3566,9 @@ def workflow_pointer_walkback(target_address: str, max_depth: int = 4) -> str:
     description="Step-by-step workflow to build, validate, and organize a Cheat Engine table (.CT) with pointer records and update-resilient AA scripts.",
 )
 def workflow_author_cheat_table(feature_name: str, target_process: str = "") -> str:
-    proc_note = f" for `{target_process}`" if target_process else ""
-    return (
-        f"Author a clean, update-resilient Cheat Engine table entry for '{feature_name}'{proc_note}:\n"
+    return workflow(
+        "workflow_author_cheat_table", {"feature_name": feature_name, "target_process": target_process},
+        "Author an update-resilient Cheat Engine table entry for the given feature and optional process.\n"
         "1. Use safe for table tools. Create a group with create_group_header.\n"
         "2. Use create_pointer_record with validated offsets and the returned parent_id.\n"
         "3. Review x64 sites with prepare_hook. Switch to safe,injection for auto_assemble_check. "

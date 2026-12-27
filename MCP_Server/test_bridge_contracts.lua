@@ -42,12 +42,30 @@ end
 local keys=0
 for name,handler in pairs(handlers) do
     keys=keys+1
-    local bad=ops.dispatch(name,function() return {success=false} end,{},true)
+    local bad=ops.dispatch(name,function() return {success=false} end,{scan_id="unused"},true)
     eq(bad.error_code,"INTERNAL_ERROR")
     assert(bad.error~="")
     eq(type(handler),"function")
 end
-eq(keys,196)
+eq(keys,198)
+local budget={rate=2,burst=1}
+local function admitted() return {success=true} end
+eq(ops.dispatch("ping",admitted,{},true,budget).success,true)
+eq(ops.dispatch("ping",error,{},true,budget).error_code,"RATE_LIMITED")
+now=now+499
+eq(ops.dispatch("ping",error,{},true,budget).error_code,"RATE_LIMITED")
+now=now+1
+eq(ops.dispatch("ping",admitted,{},true,budget).success,true)
+eq(call("get_scan_results_by_id").error_code,"INVALID_PARAMS")
+eq(call("next_scan_by_id").error_code,"INVALID_PARAMS")
+local sanitized=ops.normalize({success=false,error_code="INTERNAL_ERROR",error="private",details="private"})
+eq(sanitized.error,"Internal bridge error"); eq(sanitized.details,nil)
+eq(ops.normalize({success=false,error_code="CE_API_ERROR",error="private.lua:40: secret"}).error,"Bridge operation failed")
+local realPing=handlers.ping
+handlers.ping=function() error("private path\nmarker") end
+local thrown=json.decode(direct('{"method":"ping","id":13}'))
+eq(thrown.id,13); eq(thrown.error.code,-32603); eq(thrown.error.message,"Internal bridge error")
+handlers.ping=realPing
 eq(json.decode(direct('{"method":"scan_all","id":9}')).result.error_code,"CE_API_UNAVAILABLE")
 eq(json.decode(direct('{"method":"no_such_tool","id":4}')).error.code,-32601)
 E.StartMCPBridge()
@@ -109,12 +127,35 @@ tick(50)
 done=true; tick(50)
 eq(call("poll_scan",first).count,2); eq(call("poll_scan",first).status,"completed")
 eq(call("ping").last_scan_count,2)
+eq(call("get_scan_results_by_id",first).scan_id,first.scan_id)
 eq(call("get_scan_results").results[1].address,"0x1004")
 addresses={"1004","2000"}
 local bounded={value="1",start_address=0x1005,stop_address=0x2003,alignment="1"}
-eq(finish(call("scan_all",bounded)).count,1)
+local second=finish(call("scan_all",bounded))
+eq(second.count,1); assert(second.scan_id and second.scan_id~=first.scan_id)
 eq(call("get_scan_results").results[1].address,"0x2000")
-eq(finish(call("next_scan",{scan_type="unchanged"})).count,1)
+eq(call("get_scan_results_by_id",first).error_code,"NOT_FOUND")
+eq(call("next_scan_by_id",{scan_id=first.scan_id,scan_type="unchanged"}).error_code,"NOT_FOUND")
+eq(call("poll_scan",first).error_code,"NOT_FOUND")
+eq(call("get_scan_results_by_id",second).results[1].address,"0x2000")
+local refined=finish(call("next_scan_by_id",{scan_id=second.scan_id,scan_type="unchanged"}))
+eq(refined.count,1); assert(refined.scan_id and refined.scan_id~=second.scan_id)
+eq(call("get_scan_results_by_id",second).error_code,"NOT_FOUND")
+eq(call("get_scan_results_by_id",refined).total,1)
+pid=43
+eq(call("get_scan_results_by_id",refined).error_code,"NOT_FOUND")
+pid=42
+eq(call("get_scan_results_by_id",refined).error_code,"NOT_FOUND")
+local clock=E.os.time
+E.os.time=function() return 100 end
+local expiring=call("start_scan",{value="1",_scan_token="modern-token"})
+eq(expiring.scan_id,"modern-token")
+tick(50)
+eq(call("get_scan_results_by_id",expiring).success,true)
+E.os.time=function() return 3700 end
+eq(call("get_scan_results_by_id",expiring).error_code,"NOT_FOUND")
+eq(call("poll_scan",expiring).error_code,"NOT_FOUND")
+E.os.time=clock
 bounded.stop_address=0x2002
 eq(finish(call("scan_all",bounded)).count,0)
 eq(call("get_scan_results").total,0)
@@ -205,6 +246,11 @@ native[800]=800
 eq(call("set_breakpoint",{address=800}).error_code,"BRIDGE_BUSY")
 local bp=call("set_breakpoint",{address=256,timeout_ms=1000})
 eq(bp.slot,1)
+callbacks[256](); continued=0
+eq(call("get_breakpoint_hits",{id=bp.id}).total,1)
+eq(call("get_breakpoint_hits",{id=bp.id,clear=false}).total,1)
+eq(call("get_breakpoint_hits",{id=bp.id,clear=true}).total,1)
+eq(call("get_breakpoint_hits",{id=bp.id}).total,0)
 eq(call("set_write_breakpoint",{address=256}).error_code,"BRIDGE_BUSY")
 for i=2,4 do eq(call("set_data_breakpoint",{address=256*i}).slot,i) end
 eq(call("set_data_breakpoint",{address=4096}).error_code,"OUT_OF_RESOURCES")
@@ -245,6 +291,12 @@ local vm=finish(call("trace_access_once",{address=512,duration_ms=100}),100)
 eq(vm.backend,"dbvm"); eq(vm.hit_count,1); eq(disabled,1)
 eq(call("start_dbvm_watch",{address=256,timeout_ms=1000}).success,true)
 eq(call("poll_dbvm_watch",{address=256}).cleared,false)
+local clears=0
+E.dbvm_watch_clearlog=function() clears=clears+1; return true end
+eq(call("poll_dbvm_watch",{address=256,clear=false}).cleared,false); eq(clears,0)
+eq(call("poll_dbvm_watch",{address=256}).cleared,true); eq(clears,1)
+eq(call("poll_dbvm_watch",{address=256,clear=true}).cleared,true); eq(clears,2)
+E.dbvm_watch_clearlog=nil
 tick(1000); eq(disabled,2); eq(call("ping").active_dbvm_watches,0)
 E.dbvm_watch_retrievelog=function() error("retrieval") end
 eq(finish(call("trace_access_once",{address=256})).error_code,"CE_API_ERROR"); eq(disabled,3)
@@ -316,6 +368,48 @@ done=true; tick(50)
 eq(state.timer,nil); eq(current.destroyed,true)
 eq(E.StopMCPBridge(),true)
 eq(native[800],800)
+-- Exercise the real worker loop with cooperative stand-ins for blocking pipe calls.
+local function shutdownFixture(connected)
+    local thread={Terminated=false}
+    local worker,closed,woken,waits=nil,0,0,0
+    thread.terminate=function() thread.Terminated=true end
+    E.createThread=function(run)
+        worker=coroutine.create(function() run(thread) end)
+        assert(coroutine.resume(worker))
+        return thread
+    end
+    E.createPipe=function()
+        return {
+            Connected=true,
+            acceptConnection=function() if not connected then coroutine.yield() end end,
+            readBytes=function() coroutine.yield() end,
+            destroy=function()
+                assert(coroutine.running()==worker,"pipe destroyed from wrong thread")
+                closed=closed+1
+            end
+        }
+    end
+    E.connectToPipe=function()
+        woken=woken+1
+        assert(coroutine.resume(worker))
+        return {destroy=function() end}
+    end
+    E.sleep=function() waits=waits+1 end
+    E.StartMCPBridge()
+    assert(state.workerPipe)
+    eq(E.StopMCPBridge(),not connected)
+    if connected then
+        eq(woken,0); eq(closed,0); eq(waits,25)
+        eq(E.StartMCPBridge(),false)
+        assert(coroutine.resume(worker))
+        eq(E.StopMCPBridge(),true)
+    else
+        eq(woken,1)
+    end
+    eq(closed,1); eq(state.workerPipe,nil); eq(coroutine.status(worker),"dead")
+end
+shutdownFixture(false)
+shutdownFixture(true)
 local attempts=0
 local stranded={fl={destroy=function() attempts=attempts+1; error("destructor failed") end}}
 eq(ops.disposeScan(stranded),false)

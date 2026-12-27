@@ -18,6 +18,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import math
 import os
 import select
 import socket
@@ -323,10 +324,15 @@ class RelayHandler(socketserver.BaseRequestHandler):
             return
         prev_timeout = self.request.gettimeout()
         self.request.settimeout(AUTH_TIMEOUT_SECONDS)
-        try:
-            self.request = TLS_CONTEXT.wrap_socket(self.request, server_side=True)
-        finally:
-            self.request.settimeout(prev_timeout)
+        # wrap_socket takes ownership of the original descriptor. After a
+        # rejected handshake that socket is already closed.
+        self.request = TLS_CONTEXT.wrap_socket(self.request, server_side=True)
+        self.request.settimeout(prev_timeout)
+
+    def finish(self) -> None:
+        # socketserver will close the original (now detached) TCP socket.
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.close()
 
     def _authenticate(self, peer: str, client_ip: str) -> bool:
         if not AUTH_TOKEN:
@@ -353,10 +359,11 @@ class RelayHandler(socketserver.BaseRequestHandler):
             self.request.settimeout(prev_timeout)
         try:
             msg = json.loads(auth_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            msg = None
-        provided = msg.get("auth_token") if isinstance(msg, dict) else None
-        if not isinstance(provided, str) or not hmac.compare_digest(provided, AUTH_TOKEN):
+            token = msg.get("auth_token") if isinstance(msg, dict) else None
+            provided = token.encode("utf-8") if isinstance(token, str) else b""
+        except (UnicodeError, ValueError, RecursionError):
+            provided = b""
+        if not hmac.compare_digest(provided, AUTH_TOKEN.encode("utf-8")):
             _record_auth_failure(client_ip)
             print(f"[relay] Rejected unauthorized client: {peer}", file=sys.stderr, flush=True)
             send_frame(self.request, _auth_error_payload("Unauthorized"))
@@ -503,8 +510,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--token-file",
-        default="",
-        help="Path to a file containing the shared auth token (trailing whitespace stripped).",
+        help="Path to a UTF-8 file containing the shared auth token (whitespace stripped).",
     )
     parser.add_argument(
         "--tls-cert",
@@ -541,11 +547,11 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         print("--port must be between 1 and 65535.", file=sys.stderr)
         return 2
-    if args.idle_timeout < 0:
-        print("--idle-timeout must be >= 0.", file=sys.stderr)
+    if not math.isfinite(args.idle_timeout) or args.idle_timeout < 0:
+        print("--idle-timeout must be finite and >= 0.", file=sys.stderr)
         return 2
-    if args.pipe_timeout < 0:
-        print("--pipe-timeout must be >= 0.", file=sys.stderr)
+    if not math.isfinite(args.pipe_timeout) or args.pipe_timeout < 0:
+        print("--pipe-timeout must be finite and >= 0.", file=sys.stderr)
         return 2
     if bool(args.tls_cert) != bool(args.tls_key):
         print("--tls-cert and --tls-key must be specified together.", file=sys.stderr)
@@ -560,14 +566,18 @@ def main() -> int:
             flush=True,
         )
         resolved_token = args.token.strip()
-    elif args.token_file:
+    elif args.token_file is not None:
         try:
-            resolved_token = Path(args.token_file).read_text(encoding="utf-8").strip()
-        except OSError as exc:
+            resolved_token = Path(args.token_file).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError) as exc:
             print(f"[relay] ERROR: Failed to read --token-file: {exc}", file=sys.stderr)
             return 2
     else:
         resolved_token = os.environ.get("CE_MCP_TCP_TOKEN", "").strip()
+
+    if (args.token is not None or args.token_file is not None) and not resolved_token:
+        print("[relay] ERROR: Explicit authentication token must be nonempty.", file=sys.stderr)
+        return 2
 
     is_loopback = _is_loopback_host(args.host)
     if not is_loopback and not resolved_token and not args.allow_unauthenticated:

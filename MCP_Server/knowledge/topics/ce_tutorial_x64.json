@@ -72,7 +72,7 @@
       "name": "Standard Value-to-Hook Workflow (x64)",
       "steps": [
         "Attach with open_process() and confirm x64 layout via get_process_info().",
-        "Locate the target value using scan_all() + next_scan() + get_scan_results().",
+        "Locate the target value using scan_all, next_scan and get_scan_results. Pass each returned scan_id to the next call.",
         "Attach set_data_breakpoint(addr, access_type='w') or start_dbvm_watch(addr, mode='w') and trigger a state change.",
         "Read hits via get_breakpoint_hits() or poll_dbvm_watch(), then call disassemble() around RIP.",
         "Either resolve a stable pointer via analyze_pointer_access() or create an update-resilient hook with generate_signature() + auto_assemble()."

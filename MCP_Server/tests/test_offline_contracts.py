@@ -133,6 +133,7 @@ class TestToolParityAndAnnotations(unittest.TestCase):
             "set_execution_breakpoint": "cmd_set_breakpoint", "set_write_breakpoint": "cmd_set_data_breakpoint",
             "find_what_writes_safe": "cmd_start_dbvm_watch", "find_what_accesses_safe": "cmd_start_dbvm_watch",
             "get_watch_results": "cmd_stop_dbvm_watch",
+            "next_scan_by_id": "cmd_next_scan", "get_scan_results_by_id": "cmd_get_scan_results",
         })
         self.assertEqual(lua_handlers, expected)
         self.assertEqual(self.lua_src.count("pcall(ops.dispatch,"), 2)
@@ -221,6 +222,9 @@ class TestToolParityAndAnnotations(unittest.TestCase):
 
 
 class TestSecurityProfilesAndGates(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(srv.mcp, "_budget", srv.ToolBudget(1000, 1000)))
+
     def _run_tool(self, tool_name, arguments, env_overrides=None):
         clean_keys = [
             "CE_MCP_PROFILE",
@@ -442,7 +446,7 @@ class TestSecurityProfilesAndGates(unittest.TestCase):
 
 class TestBoundedOperations(unittest.TestCase):
     def test_preset_membership_and_retries(self):
-        for group, count in (("triage", 38), ("re", 109), ("safe", 122), ("readonly", 94)):
+        for group, count in (("triage", 38), ("re", 109), ("safe", 122), ("readonly", 92)):
             names = srv._resolve_allowed_tools(group)
             self.assertEqual(len(names), count)
             self.assertNotIn("pointer_rescan", names)
@@ -601,6 +605,42 @@ class TestRetryAndDecodingSafety(unittest.TestCase):
             client.send_command("read_memory", {"address": "0x1000", "size": 2})
         self.assertEqual(client.write_calls, 1)
 
+    def test_modern_creation_checks_private_scan_identity(self):
+        for method in ("scan_all", "start_scan", "next_scan"):
+            client = _FakeBridgeClient([
+                ("ok", {"result": {"success": True, "count": 1}}),
+                ("ok", {"result": {"success": True, "scan_id": "generated"}}),
+            ])
+            args = {"scan_id": "previous"} if method == "next_scan" else {}
+            with mock.patch.object(srv.secrets, "token_urlsafe", return_value="generated"):
+                self.assertEqual(client.send_command(method, args)["error_code"], "BRIDGE_PROTOCOL_ERROR")
+                self.assertEqual(client.send_command(method, args)["scan_id"], "generated")
+                self.assertEqual(client._last_req["params"]["_scan_token"], "generated")
+                self.assertNotIn("_scan_token", args)
+
+    def test_scan_guard_survives_reconnect_and_fails_closed_with_old_lua(self):
+        for method in ("next_scan", "get_scan_results"):
+            client = _FakeBridgeClient([
+                ("ok", {"error": {"code": -32601, "message": "Method not found"}}),
+                ("ok", {"result": {"success": False, "error_code": "NOT_FOUND", "error": "Expired"}}),
+                ("ok", {"result": {"success": True}}),
+            ])
+            args = {"scan_id": "opaque"}
+            self.assertEqual(client.send_command(method, args)["error_code"], "METHOD_NOT_FOUND")
+            self.assertEqual(client.write_calls, 1)
+            self.assertEqual(client._last_req["method"], method + "_by_id")
+            client.close()
+            self.assertEqual(client.send_command(method, args)["error_code"], "NOT_FOUND")
+            self.assertEqual(client._last_req["params"]["scan_id"], "opaque")
+            self.assertEqual(client._last_req["method"], method + "_by_id")
+            token = srv.LEGACY.set(True)
+            try:
+                self.assertTrue(client.send_command(method, {})["success"])
+                self.assertEqual(client._last_req["method"], method)
+                self.assertNotIn("_scan_token", client._last_req["params"])
+            finally:
+                srv.LEGACY.reset(token)
+
     def test_rpc_error_object_is_structured(self):
         client = _FakeBridgeClient([
             ("ok", {"error": {"code": -32601, "message": "Method not found: bogus"}}),
@@ -622,7 +662,7 @@ class TestRetryAndDecodingSafety(unittest.TestCase):
                 payload = json.loads(raw)
                 self.assertFalse(payload["success"])
                 self.assertEqual(payload["error_code"], expected_code)
-                self.assertIn(str(exc), payload["error"])
+                self.assertNotIn(str(exc), payload["error"])
 
     def test_bridge_busy_on_lock_timeout_and_internal_error_catch(self):
         # 1. Lock contention raises BridgeBusyError
@@ -665,6 +705,27 @@ class TestLiveClientConnection(unittest.TestCase):
     def setUp(self):
         # Keep simulated connection failures out of the offline test report.
         self.enterContext(mock.patch("test_mcp.print", create=True))
+
+    def test_live_client_paces_pid_checks_and_never_replays_commands(self):
+        import test_mcp as live
+
+        with mock.patch.dict(os.environ, CE_MCP_TOOL_RATE="4"):
+            client = live.MCPTestClient()
+        client.handle = object()
+        client.fixture_pid = 123
+        frames = []
+        for i, body in enumerate(({"process_id": 123}, {"success": False, "error_code": "RATE_LIMITED"}), 1):
+            frame = json.dumps({"id": i, "result": body}).encode()
+            frames.extend((struct.pack("<I", len(frame)), frame))
+        with mock.patch.object(live.time, "monotonic", side_effect=[1.0, 1.0, 1.0625, 1.25]), \
+                mock.patch.object(live.time, "sleep") as sleep, \
+                mock.patch.object(live.win32file, "WriteFile") as write, \
+                mock.patch.object(client, "_read_exact", side_effect=frames):
+            reply = client.send_command("free_memory", {})
+            self.assertEqual(reply["result"]["error_code"], "RATE_LIMITED")
+            sleep.assert_called_once_with(0.1875)
+            self.assertEqual([json.loads(call.args[1][4:])["method"] for call in write.call_args_list],
+                             ["ping", "free_memory"])
 
     def test_pipe_recreated_after_diagnostic(self):
         import test_mcp as live
@@ -891,13 +952,13 @@ class TestLuaBridgeStaticInvariants(unittest.TestCase):
         self.assertTrue(re_tools.issubset(registered))
         self.assertLess(len(re_tools), len(registered))
 
-        # Verify triage preset (38 tools) and readonly preset (94 tools)
+        # Verify triage preset (38 tools) and readonly preset (92 tools)
         triage_tools = set().union(*(srv._TOOL_GROUPS[g] for g in srv._TOOL_GROUP_PRESETS["triage"]))
         self.assertEqual(len(triage_tools), 38)
         self.assertTrue(triage_tools.issubset(registered))
 
         readonly_tools = set(srv._READ_ONLY_TOOLS) | {"ping"} | set(srv._LOCAL_TOOLS)
-        self.assertEqual(len(readonly_tools), 94)
+        self.assertEqual(len(readonly_tools), 92)
         self.assertTrue(readonly_tools.issubset(registered))
 
         # Verify the 3 built-in @mcp.prompt() workflow templates are registered

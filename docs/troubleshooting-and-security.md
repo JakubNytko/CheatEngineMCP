@@ -37,13 +37,15 @@ When `allow_lua_exec = true` and `allow_shell = false`, `ce_mcp_bridge.lua` exec
 
 ### TCP Relay Network Security
 - `MCP_Server/ce_tcp_relay.py` supports optional **TLS** (`--tls-cert` / `--tls-key` on the relay; `CE_MCP_TCP_TLS=1` and optional `CE_MCP_TCP_CA` on the client) as well as `--token-file` (preferred over `--token` to avoid exposing secrets in process listings) and failed-auth rate limiting.
-- Binding to any non-loopback address (anything other than `127.0.0.1`, `::1`, or `localhost`) is **refused** unless a token is configured (or `--allow-unauthenticated` is explicitly passed, which is unsafe).
+- The relay refuses a non-loopback bind without a token unless `--allow-unauthenticated` is explicitly passed. This override is unsafe. Loopback still permits a client without a token if authentication is left unconfigured. A blank `--token` or empty `--token-file` stops startup.
+- When using TLS, set `CE_MCP_HOST` to a name or address listed on the server certificate. Use `CE_MCP_TCP_CA` for a private CA. A token alone leaves traffic in plaintext.
 - Keep the relay bound to loopback (`127.0.0.1` / `::1`) and use TLS or an SSH/WireGuard tunnel whenever crossing untrusted networks.
 
 ---
 
 ## Known Limitations
 
+- **Pipe shutdown pending** means a worker still owns the pipe. Close direct MCP clients and stop the relay, which keeps its pipe open even after the last TCP client disconnects. Retry `StopMCPBridge()` once the worker exits. The bridge wakes an idle listener with an empty connection and waits briefly for the worker to release the pipe. A `false` return blocks replacement until cleanup succeeds.
 - **Relay contention:** Requests share one pipe. A request that waits five seconds for the relay lock receives `-32000` (`BRIDGE_BUSY`). Check for a long-running operation before retrying.
 - **32 MiB wire frame cap:** Individual request or response frames larger than 32 MiB (`MAX_FRAME_SIZE_BYTES`) fail with `BRIDGE_PROTOCOL_ERROR`. Use pagination (`offset`/`limit`) or smaller `read_memory` sizes (for reads > 4096 bytes, `include_bytes` defaults to `false` to avoid serialization stalls).
 - **Shared CE state.** Use a single trusted operator per CE instance. Avoid interleaving workflows that change the target or scans. A timeout or cancelled request can leave a command running. Check state before retrying.

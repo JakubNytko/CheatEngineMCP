@@ -11,7 +11,7 @@ This guide walks you through installing the Python MCP server, loading the Lua b
 | **Operating System** | Windows (for Cheat Engine and native Named Pipe mode) | `mcp_cheatengine.py` can also run on Linux, macOS, WSL, or inside a container using [TCP Relay mode](workflows.md#5-using-the-tcp-relay-wsl-containers-remote-hosts). |
 | **Cheat Engine** | Windows installation with Lua support | Required to host `MCP_Server/ce_mcp_bridge.lua`. DBVM is optional unless you use Ring -1 watch/kernel tools. |
 | **Python** | Python 3.11+ | Needed for `MCP_Server/mcp_cheatengine.py` and `MCP_Server/ce_tcp_relay.py`. |
-| **Python Packages** | `mcp>=2.4,<3`, `anyio>=4.9` and, on the Windows host, `pywin32>=306` | The SDK handles discovery, legacy initialization and Windows framing. TCP-only clients use `requirements-tcp.txt`. |
+| **Python Packages** | `mcp>=2.4,<3`, `anyio>=4.9`, `jsonschema>=4.18`, `referencing>=0.30` and, on the Windows host, `pywin32>=306` | The SDK handles discovery, legacy initialization and Windows framing. TCP-only clients use `requirements-tcp.txt`. |
 
 > [!CAUTION]
 > **Mandatory Cheat Engine BSOD Prevention Setting**
@@ -89,7 +89,7 @@ dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])
 [MCP v12.0.0] MCP Server Listening on: CE_MCP_Bridge_v99
 ```
 
-Reloading resets bridge state. The top of `ce_mcp_bridge.lua` invokes `_G.__CE_MCP_BRIDGE_STOP` / `StopMCPBridge` to cleanly tear down prior worker threads, named pipes, hardware breakpoints, DBVM watches, scan objects, and kernel MDL handles before starting a fresh instance. If cleanup is pending, wait for the drain to finish and retry. Restart the isolated CE session if it fails.
+Close clients and stop any relay before reloading. Reloading resets bridge state. The top of `ce_mcp_bridge.lua` invokes `_G.__CE_MCP_BRIDGE_STOP` / `StopMCPBridge` to cleanly tear down prior worker threads, named pipes, hardware breakpoints, DBVM watches, scan objects, and kernel MDL handles before starting a fresh instance. If cleanup is pending, wait for the drain to finish and retry. Restart the isolated CE session if it fails.
 
 ---
 

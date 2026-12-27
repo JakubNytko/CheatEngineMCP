@@ -5,3 +5,5 @@
 # MCP SDK (Model Context Protocol) - Required for AI agent communication
 mcp>=2.4,<3
 anyio>=4.9
+jsonschema>=4.18
+referencing>=0.30

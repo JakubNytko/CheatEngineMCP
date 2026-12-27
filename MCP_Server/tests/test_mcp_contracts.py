@@ -1,4 +1,5 @@
 """Public SDK contracts, with a fully mocked CE backend."""
+import asyncio
 import json
 import os
 import sys
@@ -10,7 +11,6 @@ from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 from mcp import Client, MCPError
-from mcp.server.mcpserver.exceptions import ToolError
 
 MCP_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MCP_DIR))
@@ -20,6 +20,9 @@ with patch.dict(os.environ, CE_MCP_TOOL_GROUPS="all",
 
 
 class TestCatalog(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(srv.mcp, "_budget", srv.ToolBudget(1000, 1000)))
+
     async def test_catalog(self):
         fixture = Path(__file__).parent / "fixtures" / "catalog.json"
         expected = json.loads(fixture.read_text(encoding="utf-8"))
@@ -105,8 +108,10 @@ class TestCatalog(unittest.IsolatedAsyncioTestCase):
                         invalid = {**args, key: {"invalid": True}}
                         self.assertFalse(validator.is_valid(invalid))
                         send.reset_mock()
-                        with self.assertRaises(ToolError):
-                            await srv.mcp.call_tool(tool.name, invalid)
+                        failure = await srv.mcp.call_tool(tool.name, invalid)
+                        self.assertTrue(failure.is_error)
+                        Draft202012Validator(tool.output_schema).validate(failure.structured_content)
+                        self.assertEqual(json.loads(failure.content[0].text)["error_code"], "INVALID_PARAMS")
                         send.assert_not_called()
         self.assertEqual(checked, {(name, k) for name, keys in nullable.items() for k in keys.split()})
 
@@ -150,6 +155,64 @@ class TestCatalog(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(result.is_error)
                     self.assertEqual(json.loads(result.content[0].text)["error_code"], "PERMISSION_DENIED")
                     send.assert_not_called()
+
+    async def test_budget_is_shared_refills_and_rejects_before_dispatch(self):
+        now = 0.0
+        with patch.object(srv.mcp, "_budget", srv.ToolBudget(2, 2, lambda: now)), \
+                patch.object(srv.ce_client, "send_command", return_value={"success": True}) as send:
+            results = await asyncio.gather(*(srv.mcp.call_tool("ping", {}) for _ in range(10)))
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(sum(r.is_error for r in results), 8)
+            now = 0.499
+            with patch.object(srv, "get_knowledge_registry") as registry:
+                denied = await srv.mcp.call_tool("search_knowledge", {"query": "scan"})
+                self.assertEqual(json.loads(denied.content[0].text)["error_code"], "RATE_LIMITED")
+                registry.assert_not_called()
+            now = 0.5
+            self.assertFalse((await srv.mcp.call_tool("ping", {})).is_error)
+            self.assertEqual(send.call_count, 3)
+        for setting in ("0", "10001", "bad"):
+            with patch.dict(os.environ, CE_MCP_TOOL_RATE=setting), self.assertRaises(ValueError):
+                srv.ToolBudget.from_env()
+
+    async def test_schema_blocks_coercion_before_any_backend_call(self):
+        tools = {t.name: t for t in await srv.mcp.list_tools()}
+        with patch.object(srv.ce_client, "send_command") as send:
+            for name, args in (
+                ("set_memory_record_active", {"id": "1", "active": True}),
+                ("set_memory_record_active", {"id": 1, "active": 0}),
+                ("read_pointer", {"address": "fixture", "offsets": [0, True]}),
+                ("create_pointer_record", {"base": "fixture", "description": "test", "offsets": ["1"]}),
+                ("batch_read", {"entries": [["not-an-object"]]}),
+            ):
+                with self.subTest(tool=name):
+                    self.assertFalse(Draft202012Validator(tools[name].input_schema).is_valid(args))
+                    failure = await srv.mcp.call_tool(name, args)
+                    self.assertTrue(failure.is_error)
+                    self.assertEqual(failure.structured_content, {"result": failure.content[0].text})
+                    Draft202012Validator(tools[name].output_schema).validate(failure.structured_content)
+                    self.assertEqual(json.loads(failure.content[0].text)["error_code"], "INVALID_PARAMS")
+            send.assert_not_called()
+
+    async def test_internal_information_stays_out_of_results_and_logs(self):
+        private = "C:/private/marker\nsecret-123"
+        for reply in (
+            {"success": False, "error_code": "INTERNAL_ERROR", "error": private, "details": private},
+            {"success": False, "error_code": "CE_API_ERROR", "error": "private/marker.lua:8: secret-123"},
+            {"success": False, "error_code": "SCAN_ERROR", "error": "C:/private/marker"},
+            srv._format_rpc_error({"code": -32603, "message": private, "data": private}),
+            srv._format_rpc_error({"code": [], "message": private}),
+            ConnectionError(private), TimeoutError(private), RuntimeError(private),
+        ):
+            with self.subTest(kind=type(reply)), patch.object(srv.ce_client, "send_command", side_effect=[reply]), \
+                    self.assertLogs("mcp_cheatengine", level="INFO") as logs:
+                srv._logger.info("Testing sanitized result")
+                result = await srv.mcp.call_tool("ping", {})
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.structured_content, {"result": result.content[0].text})
+                for marker in ("private/marker", "secret-123"):
+                    self.assertNotIn(marker, result.model_dump_json())
+                    self.assertNotIn(marker, str(logs.output))
 
     async def test_resource_failure_is_sanitized(self):
         with self.assertLogs("mcp.server.mcpserver.server", level="ERROR"), \
